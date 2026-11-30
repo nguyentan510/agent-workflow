@@ -1,16 +1,15 @@
 ---
 name: agent-workflow
-description: Thiết lập và vận hành dự án chạy bằng nhiều phiên Claude Code theo work package: một Orchestrator, Builder cố định theo làn, một Reviewer cố định. Dùng khi khảo sát repo, setup quy trình, lập gói, giao phiếu, duyệt và gộp PR, chuyển giao Orchestrator hoặc khôi phục luồng đang chạy. Also use for multi-session Claude Code orchestration, work packages, builder/reviewer handoff, assignment tickets and merge gates.
+description: Thiết lập và vận hành dự án chạy bằng nhiều phiên Claude Code theo gói việc, lấy GitHub làm nguồn sự thật: một Orchestrator, mỗi gói một Builder mới, mỗi lượt duyệt một Reviewer mới, cổng gộp bằng required checks. Dùng khi setup quy trình, viết gói việc, giao việc, duyệt và gộp PR. Also use for multi-session Claude Code orchestration, work packages, builder/reviewer handoff and merge gates.
 ---
 
-# Điều phối phiên Claude Code theo work package
+# Điều phối phiên Claude Code theo gói việc
 
-Nguồn sự thật của một dự án là `docs/agents.md` của chính dự án (sinh từ [giao thức](references/protocol.md) lúc setup), cộng phần ghi đè trong `CLAUDE.md` và `agent-workflow.json`. Khi dự án đã có `docs/agents.md`, làm theo tệp đó; skill chỉ cung cấp lệnh và mẫu. Mọi lệnh dưới đây là `node <thư mục skill>/scripts/workflow.mjs <lệnh> <target>`.
+Giao thức đầy đủ: [references/protocol.md](references/protocol.md); `init` chép nó thành `docs/agents.md` của dự án. Khi dự án đã có `docs/agents.md` và `CLAUDE.md`, làm theo hai tệp đó.
 
-1. **Khảo sát:** chạy `detect <target>`. Đọc `CLAUDE.md`, `docs/agents.md` nếu có, manifest và CI. Báo bằng chứng và điểm còn thiếu rồi dừng.
-2. **Setup:** chạy `setup <target> --project <tên>` để xem trước, rồi thêm `--apply`. Gộp `templates/claude-md-overrides.md` vào `CLAUDE.md`, điền `agent-workflow.json` (làn, model Claude cho từng vai, `enum_style`, `state_write`). Chạy `validate <target>`.
-3. **Nhận vai Orchestrator:** chạy `lease <target> acquire orchestrator --holder <session-id>`. Không lấy được khóa thì dừng và báo chủ dự án. Ghi mình vào bảng phiên, đối chiếu sổ event với PR, branch và CI (`status <target>`).
-4. **Lập gói:** viết `<workflow_dir>/packages/<id>.yaml` theo [mẫu](assets/package.template.yaml) và [ví dụ](assets/package.example.yaml), chạy `validate` đến khi hết lỗi, đưa file gói lên nhánh chính qua PR.
-5. **Giao:** chọn gói trong `assignable_together` của `status`. Dùng lại phiên cố định của làn (`<project>/builder-<n>`, `<project>/reviewer`); chỉ tạo phiên khi vị trí trống hoặc phải tạo lại theo giao thức mục 4. Sinh phiếu bằng `ticket <target> <id> --role builder|reviewer --report-to <session-id>`, gửi đi, chờ `ACK`. Ghi mọi chuyển trạng thái bằng `record`; không sửa sổ event bằng tay.
-6. **Duyệt và gộp:** chỉ gộp khi Reviewer `pass` và CI xanh trên đúng head đang gộp. Ghi trạng thái lên nhánh chính theo `state_write` của dự án.
-7. **Sự cố:** phiên con chạy sai thì gửi `ORCH →` yêu cầu dừng; không dừng được thì mở điểm chờ người. Không tự sửa quy tắc quyền. Chuyển giao Orchestrator: phiên cũ gỡ khóa và được lưu trữ trước, phiên mới lấy khóa rồi nhắn mọi phiên con đổi `report_to`.
+1. **Setup:** chạy `node <skill>/scripts/workflow.mjs init <repo>` để xem trước, rồi thêm `--apply`. Lệnh sinh `docs/agents.md`, `CLAUDE.md` (nếu chưa có), `work/_example.yaml`, `.github/agent-workflow.mjs`, workflow cổng gộp và `.claude/settings.json`; không ghi đè file đã có. Đưa các file này lên nhánh chính qua PR. Nhắc chủ dự án điền mục Ủy quyền trong `CLAUDE.md` và bật branch protection (protocol mục 6). Từ đây mọi lệnh là `node .github/agent-workflow.mjs <lệnh> .`.
+2. **Viết gói:** tạo `work/<id>.yaml` theo `work/_example.yaml`, chạy `validate` đến khi hết lỗi, đưa lên nhánh chính qua PR trước khi giao.
+3. **Giao:** chạy `status`, chọn gói trong `assignable_together`. Tạo một phiên Builder mới cho mỗi gói (tag `aw:<project>`, `role:builder`, `wp:<id>`), prompt theo protocol mục 5. Không vượt số Builder chạy cùng lúc ghi trong `CLAUDE.md`. Theo dõi sự kiện PR của gói; tin nhắn từ phiên con theo định dạng ba dòng ở protocol mục 5, đối chiếu lại bằng `status`.
+4. **Duyệt:** khi PR ready và CI `scope` xanh, tạo một phiên Reviewer mới với số PR và head SHA.
+5. **Gộp:** khi có `review-pass`, bật auto-merge nếu mục Ủy quyền cho phép; nếu không thì báo chủ dự án. Không gộp khi required checks chưa xanh. Không bật được auto-merge vì nhánh chưa có required checks thì gộp kèm `sha` của head đã duyệt (protocol mục 4). Cài đặt repo (visibility, auto-merge, branch protection) do chủ dự án bật; kiểm bằng lệnh ở protocol mục 6.
+6. **Dừng và hỏi** theo protocol mục 8. Không tự mở rộng quyền, không sửa mục Ủy quyền hay quy tắc quyền.
