@@ -18,7 +18,18 @@ Tên file, khóa, enum và thuật ngữ dùng tiếng Anh. Mô tả và diễn 
 
 Xác định repository root bằng Git, lấy HEAD và branch của checkout. Xác định target từ yêu cầu người dùng và marker theo đường dẫn. Với monorepo, kiểm thành viên workspace từ manifest gốc và scripts của package đích. So các lockfile ở cùng phạm vi. Nếu mâu thuẫn hoặc thiếu target, ghi `needs_decision`. Remote HEAD lưu cục bộ và branch checkout là gợi ý cho base. Xác nhận base từ cấu hình đã duyệt hoặc metadata nhà cung cấp trước khi giao.
 
-Ghi từng lệnh kiểm ở dạng `{id, cwd, shell, run, source}` với repo-relative cwd. Ưu tiên cấu hình đã duyệt, chỉ dẫn theo đường dẫn, CI đúng scope, rồi script và lockfile. Gắn `confirmed` khi đã đối chiếu nguồn, `proposed` khi còn suy luận và `unavailable` khi thiếu lệnh hoặc runtime. Ghi các điều kiện như phần cứng đo, giới hạn mạng, toolchain và quyền. Khảo sát chỉ đọc. Setup xem trước, tạo riêng file thiếu và xử lý nội dung hiện có qua diff có chủ đích.
+Ghi từng lệnh kiểm ở dạng `{id, cwd, shell, run, source, status}` với repo-relative cwd. Ưu tiên cấu hình đã duyệt, chỉ dẫn theo đường dẫn, CI đúng scope, rồi script và lockfile. Gắn `confirmed` khi đã đối chiếu nguồn, `proposed` khi còn suy luận và `unavailable` khi thiếu lệnh hoặc runtime. Ghi các điều kiện như phần cứng đo, giới hạn mạng, toolchain và quyền. Khảo sát chỉ đọc. Setup xem trước, tạo riêng file thiếu và xử lý nội dung hiện có qua diff có chủ đích.
+
+`setup --apply` tạo các tệp sau nếu chưa có, không ghi đè tệp đã tồn tại:
+
+| Tệp | Nội dung |
+| --- | --- |
+| `docs/agents.md` | Bản ngắn cho dự án: vị trí dữ liệu, lệnh và quy tắc chính |
+| `.agent-workflow/project.json` | Base branch, capability và lệnh kiểm đã xác nhận |
+| `.agent-workflow/ledger.jsonl` | Ledger rỗng |
+| `.agent-workflow/.gitignore` | Bỏ qua `ledger.lock` |
+| `.agent-workflow/packages/_template.yaml`, `_example.yaml` | Mẫu gói và ví dụ đã điền |
+| `.agent-workflow/templates/handoff.yaml`, `review.yaml` | Mẫu artifact bàn giao và review |
 
 | Runtime | Chỉ dẫn dự án | Cấu hình agent |
 | --- | --- | --- |
@@ -36,7 +47,7 @@ Chỉ dẫn gợi ý trong file runtime: “Tuân theo `docs/agents.md` khi đi�
 | Builder | Làm gói, chạy verify, mở hoặc cập nhật PR theo quyền, bàn giao | `owns`, đường dẫn ADR đã cấp và artifact handoff |
 | Reviewer | Fresh context, đọc package/diff/handoff, chạy lại verify và kiểm từng tiêu chí | Artifact review và đầu ra tạm phục vụ kiểm tra trong checkout riêng |
 
-Kiểm `depends` không có chu trình, mọi dependency đã `merged`, human gate đã mở và hai gói đang chạy có scope không chồng lấn. `owns` và `out_of_scope` dùng đường dẫn tương đối phân biệt hoa thường như Git, tên tệp chính xác hoặc tiền tố thư mục kết thúc bằng `/`. `out_of_scope` có ưu tiên từ chối. Thêm ADR vào phạm vi được dự án cấp. Bảo vệ cấu hình policy, package revision, workflow và ngưỡng kiểm bằng rulesets/quyền thích hợp. Checkout riêng giúp cô lập thao tác Git, còn quyền ghi cần sandbox, token và CI đủ mạnh.
+Kiểm `depends` không có chu trình, mọi dependency đã `merged`, human gate đã mở và hai gói đang chạy có scope không chồng lấn. `owns` và `out_of_scope` dùng đường dẫn tương đối phân biệt hoa thường như Git, tên tệp chính xác hoặc tiền tố thư mục kết thúc bằng `/`. `out_of_scope` có ưu tiên từ chối. Gói `lane: sequential` không chạy cùng bất kỳ gói đang chạy nào; gói `parallel` chạy song song với gói `parallel` khác nếu `owns` không chồng lấn. Thêm ADR vào phạm vi được dự án cấp. Bảo vệ cấu hình policy, package revision, workflow và ngưỡng kiểm bằng rulesets/quyền thích hợp. Checkout riêng giúp cô lập thao tác Git, còn quyền ghi cần sandbox, token và CI đủ mạnh.
 
 Giữ mã định danh Builder `<project>/builder/<package-id>`; dùng `wp/<id-lowercase>` theo quy ước dự án. Lưu runtime ID nếu có. Khi phiên mất, giao Builder mới theo cùng định danh logic và khôi phục checkpoint. Mỗi Reviewer mới có suffix `r<n>`, ngữ cảnh mới và checkout sạch detached tại đúng SHA. Lưu bằng chứng ngoài nhánh sản phẩm. Để tránh lặp quy tắc, phiếu giao việc chỉ gồm các tham chiếu sau.
 
@@ -62,12 +73,51 @@ prior_review: null
 | `in_review → awaiting_ci` | Reviewer pass ở đúng revision và head. Checks đang chờ. |
 | `in_review / awaiting_ci → passed` | Direct merge đã đủ review, required checks, approvals và điều kiện nhánh. |
 | `in_review / awaiting_ci → ready_to_queue → queued` | Review và các điều kiện đầu vào của queue đã đạt. Provider xác nhận nhận gói và tự kiểm ứng viên tích hợp. |
+| `awaiting_ci / queued → returned` | CI hoặc queue báo lỗi cần Builder sửa. Tăng `ci_return_count`, không tính vào `return_count`. |
+| `in_review / awaiting_ci / passed / ready_to_queue / queued → submitted` | PR head đổi trước merge. Verdict cũ mất hiệu lực. |
 | `passed / queued → merged` | Nhà cung cấp xác nhận PR đã gộp, ghi merge SHA. |
 | `* → blocked / needs_decision` | Mất capability, bằng chứng không truy xuất được, hoặc chạm `ask_before`/human gate. Ghi lý do và `resume_to`. |
 
 Khi PR head thay đổi trước merge, vô hiệu verdict cũ và quay lại `submitted` sau khi kiểm head mới. Tăng số lượt review khi tạo phiên Reviewer mới. Đồng bộ base, CI pending và lỗi runner có bộ đếm riêng với `return_count`. Phân nguyên nhân CI đỏ trong giới hạn truy cập. Lỗi cần sửa quay về Builder. Lỗi runner có thể retry tối đa một lần rồi ghi blocker rõ ràng.
 
 Ghi event với `event_id`, `expected_revision`, `package_id`, `package_revision`, `review_round`, `operation_id`, `from`, `to`, SHA và bằng chứng liên quan. Trước tác vụ tạo PR, enqueue hoặc merge, ghi intent và khóa logic trên gói. Khi timeout hoặc resume, truy vấn nhà cung cấp để tìm tác vụ đã thực hiện trước khi thử lại. So version khi ghi để từ chối report cũ hoặc trùng. Ghi bằng chứng merge rồi mới giải phóng worktree và phạm vi. Chỉ có một writer trong bản thủ công. Một runner nhiều phiên cần lưu trạng thái bền vững và khóa hoặc giao dịch thực sự.
+
+## Ledger
+
+Ledger là `.agent-workflow/ledger.jsonl`, mỗi dòng một event JSON, chỉ nối thêm. Trạng thái của gói là kết quả phát lại các event theo thứ tự. Không sửa tay dòng cũ; sai thì ghi event mới.
+
+| Trường | Bắt buộc | Ý nghĩa |
+| --- | --- | --- |
+| `event_id` | Có (`record` tự sinh) | Định danh duy nhất |
+| `at` | Không (`record` tự điền) | Thời điểm ISO 8601 |
+| `package_id`, `package_revision` | Có | Gói và revision đang áp dụng |
+| `expected_revision` | Có | Số event đã có của gói trước event này; lệch nghĩa là report cũ hoặc trùng |
+| `review_round` | Có | Tăng 1 khi chuyển `in_review`, giữ nguyên ở các event khác |
+| `operation_id` | Có | Khóa idempotent cho tác vụ với nhà cung cấp (tạo PR, enqueue, merge) |
+| `from`, `to` | Có | Trạng thái trước và sau |
+| `actor` | Không | Định danh logic của vai ghi event |
+| `base_sha` | Khi `to = assigned` | Commit gốc giao cho Builder |
+| `head_sha` | Khi `submitted`, `in_review`, verdict pass | Head đang xét |
+| `merge_sha` | Khi `merged` | SHA nhà cung cấp trả về |
+| `human_gate_approved_by` | Khi giao gói có `human_gate` | Người đã duyệt |
+| `reason`, `resume_to` | Khi `blocked` hoặc `needs_decision` | Lý do và trạng thái sẽ quay lại |
+| `evidence` | Khi `awaiting_ci`, `passed`, `ready_to_queue`, `merged` | Danh sách đường dẫn artifact, URL PR, run ID |
+
+Ví dụ:
+
+```json
+{"package_id":"WP-K1-02","package_revision":"3f2a91c","expected_revision":0,"review_round":0,"operation_id":"assign-WP-K1-02-1","from":"pending","to":"assigned","actor":"proj/orchestrator","base_sha":"9b1e4d07"}
+```
+
+Lệnh của `scripts/workflow.mjs`, chạy với target là thư mục bất kỳ trong repo:
+
+| Lệnh | Tác dụng |
+| --- | --- |
+| `validate <target>` | Kiểm mọi package (trường bắt buộc, đường dẫn, `owns` chồng `out_of_scope`, DAG) và phát lại ledger. Exit 1 nếu có lỗi. |
+| `status <target>` | Trạng thái, số lượt review/trả về của từng gói và danh sách gói sẵn sàng giao kèm lý do chờ. |
+| `record <target> <event.json \| ->` | Khóa ledger, kiểm event theo trạng thái hiện tại rồi nối thêm. Từ chối nếu ledger đang lỗi hoặc package không hợp lệ. |
+
+Package viết bằng tập con YAML: mapping, list dạng khối hoặc `[a, b]`, chuỗi, số nguyên, `true`/`false`/`null` và comment. Không dùng anchor, block scalar `|`/`>` hay flow map. Đặt SHA và revision trong ngoặc kép để không bị đọc thành số.
 
 ## Verify, review và merge
 

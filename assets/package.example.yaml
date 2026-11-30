@@ -1,0 +1,45 @@
+# Ví dụ đã điền đầy đủ. Tệp bắt đầu bằng "_" không được validate.
+schema_version: 1
+id: WP-K1-02
+goal: "Thêm endpoint GET /health trả về trạng thái, version và uptime"
+milestone: K1
+lane: parallel
+depends: [WP-K1-01]
+owns:
+  - src/routes/health.ts
+  - test/routes/health.test.ts
+reads:
+  - src/server.ts
+  - src/config/
+out_of_scope:
+  - src/config/
+  - package.json
+adr_path: null
+context:
+  - path: docs/adr/0003-observability.md
+    why: "Định dạng phản hồi health đã chốt"
+environment:
+  - "Node.js 20, không cần mạng"
+ask_before:
+  - "Thêm dependency mới"
+  - "Sửa src/server.ts để đăng ký route"
+verify:
+  - id: unit
+    cwd: .
+    shell: bash
+    run: "npm test -- test/routes/health.test.ts"
+    source: "package.json scripts.test; .github/workflows/ci.yml job test"
+    status: confirmed
+  - id: lint
+    cwd: .
+    shell: bash
+    run: "npm run lint"
+    source: ".github/workflows/ci.yml job lint"
+    status: confirmed
+done:
+  - criterion: "GET /health trả 200 với status, version và uptime_s"
+    evidence: "Exit code và log của verify unit"
+  - criterion: "Không đổi tệp ngoài owns"
+    evidence: "git diff --name-status <merge-base>..<head>"
+human_gate: null
+max_returns: 2

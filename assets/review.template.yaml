@@ -1,0 +1,17 @@
+# Reviewer điền sau khi kiểm trong checkout sạch, detached tại reviewed_head.
+schema_version: 1
+kind: review
+package_id: WP-K0-01
+package_revision: ""
+review_round: 1
+reviewer: "<project>/reviewer/<package-id>/r1"
+pr: null
+reviewed_head: ""
+verdict: null  # pass | returned
+criteria: []  # Mỗi mục có criterion (trích từ done), result (pass | fail | not_verified) và evidence
+scope:
+  diff_command: "git diff --name-status <merge-base>..<reviewed_head>"
+  outside_owns: []  # Tệp thay đổi ngoài owns hoặc nằm trong out_of_scope
+verify: []  # Mỗi mục có id, exit_code, artifact; chạy lại, không tin kết quả của Builder
+findings: []  # Mỗi mục có severity (blocker | major | minor), path, summary và required_fix
+ci: pending  # pending | passed | failed; Orchestrator vẫn tự kiểm required checks

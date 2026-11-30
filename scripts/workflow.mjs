@@ -1,6 +1,8 @@
 import { spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import {
-  lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync,
+  appendFileSync, closeSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync,
+  unlinkSync, writeFileSync,
 } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
@@ -137,12 +139,18 @@ function detect(target) {
   };
 }
 
+const asset = (name) => () => readFileSync(new URL("../assets/" + name, import.meta.url), "utf8");
 const scaffold = [
-  ["docs/agents.md", () => readFileSync(new URL("../references/protocol.md", import.meta.url), "utf8")],
+  ["docs/agents.md", asset("agents.project.md")],
   [".agent-workflow/project.json", () => JSON.stringify({
     schema_version: 1, base_branch: null, capabilities: {}, checks: [],
   }, null, 2) + "\n"],
-  [".agent-workflow/packages/_template.yaml", () => readFileSync(new URL("../assets/package.template.yaml", import.meta.url), "utf8")],
+  [".agent-workflow/ledger.jsonl", () => ""],
+  [".agent-workflow/.gitignore", () => "ledger.lock\n"],
+  [".agent-workflow/packages/_template.yaml", asset("package.template.yaml")],
+  [".agent-workflow/packages/_example.yaml", asset("package.example.yaml")],
+  [".agent-workflow/templates/handoff.yaml", asset("handoff.template.yaml")],
+  [".agent-workflow/templates/review.yaml", asset("review.template.yaml")],
 ];
 
 function setup(target, apply) {
@@ -175,14 +183,566 @@ function setup(target, apply) {
   };
 }
 
-try {
-  const [command, target, flag, ...extra] = process.argv.slice(2);
-  if (!target || extra.length || !["detect", "setup"].includes(command)
-      || (flag !== undefined && (command !== "setup" || flag !== "--apply"))) {
-    throw new Error("Usage: node workflow.mjs detect <target> | setup <target> [--apply]");
+// ---------------------------------------------------------------------------
+// YAML tối giản cho package: mapping, sequence dạng khối, flow list `[a, b]`,
+// chuỗi thường hoặc có ngoặc, số nguyên, true/false/null và comment `#`.
+// Không hỗ trợ anchor, block scalar `|`/`>`, flow map khác `{}` hay khóa có ngoặc.
+
+function stripComment(line) {
+  let quote = null;
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i];
+    if (quote) {
+      if (c === "\\" && quote === '"') i++;
+      else if (c === quote) quote = null;
+    } else if (c === '"' || c === "'") quote = c;
+    else if (c === "#" && (i === 0 || /\s/.test(line[i - 1]))) return line.slice(0, i);
   }
-  const result = command === "detect" ? detect(target) : setup(target, flag === "--apply");
+  return line;
+}
+
+function splitFlow(inner) {
+  const parts = [];
+  let quote = null;
+  let current = "";
+  for (let i = 0; i < inner.length; i++) {
+    const c = inner[i];
+    if (quote) {
+      if (c === "\\" && quote === '"') { current += c + inner[++i]; continue; }
+      if (c === quote) quote = null;
+    } else if (c === '"' || c === "'") quote = c;
+    else if (c === ",") { parts.push(current); current = ""; continue; }
+    else if ("[]{}".includes(c)) throw new Error("flow lồng nhau không được hỗ trợ");
+    current += c;
+  }
+  parts.push(current);
+  return parts.map((part) => part.trim()).filter((part, index, all) => part !== "" || index < all.length - 1);
+}
+
+function parseScalar(raw) {
+  const s = raw.trim();
+  if (s === "" || s === "~" || s === "null") return null;
+  if (s === "true") return true;
+  if (s === "false") return false;
+  if (/^-?\d+$/.test(s)) return Number(s);
+  if (s.startsWith('"')) return JSON.parse(s);
+  if (s.startsWith("'")) {
+    if (s.length < 2 || !s.endsWith("'")) throw new Error("chuỗi ' chưa đóng");
+    return s.slice(1, -1).replace(/''/g, "'");
+  }
+  if (s.startsWith("[")) {
+    if (!s.endsWith("]")) throw new Error("flow list chưa đóng");
+    return splitFlow(s.slice(1, -1)).map(parseScalar);
+  }
+  if (s === "{}") return {};
+  if (s.startsWith("{")) throw new Error("flow map không được hỗ trợ, dùng mapping dạng khối");
+  if (s === "|" || s === ">" || /^[|>][+-]?\d*$/.test(s)) throw new Error("block scalar không được hỗ trợ, dùng chuỗi có ngoặc");
+  if (s.startsWith("&") || s.startsWith("*") || s.startsWith("!")) throw new Error("anchor, alias và tag không được hỗ trợ");
+  return s;
+}
+
+const KEY = /^([A-Za-z_][\w-]*)\s*:(?:\s+(.*))?$/;
+const isItem = (line) => line.body === "-" || line.body.startsWith("- ");
+
+function parseYaml(text) {
+  const lines = [];
+  text.replace(/^﻿/, "").split(/\r?\n/).forEach((raw, index) => {
+    const body = stripComment(raw).replace(/\s+$/, "");
+    if (!body.trim() || body.trim() === "---") return;
+    const indent = body.length - body.trimStart().length;
+    if (body.slice(0, indent).includes("\t")) throw new Error("dòng " + (index + 1) + ": không dùng tab để thụt lề");
+    lines.push({ n: index + 1, indent, body: body.trim() });
+  });
+  let i = 0;
+  const fail = (line, message) => { throw new Error("dòng " + line.n + ": " + message); };
+  const scalarAt = (line, raw) => {
+    try { return parseScalar(raw); } catch (error) { return fail(line, error.message); }
+  };
+  function block(indent) {
+    return isItem(lines[i]) ? sequence(indent) : mapping(indent);
+  }
+  function mapping(indent) {
+    const object = {};
+    while (i < lines.length && lines[i].indent === indent && !isItem(lines[i])) {
+      const line = lines[i];
+      const match = KEY.exec(line.body);
+      if (!match) fail(line, "cần dạng `key: value`");
+      if (Object.hasOwn(object, match[1])) fail(line, "khóa `" + match[1] + "` bị lặp");
+      i++;
+      if (match[2] !== undefined && match[2] !== "") object[match[1]] = scalarAt(line, match[2]);
+      else if (i < lines.length && lines[i].indent > indent) object[match[1]] = block(lines[i].indent);
+      else if (i < lines.length && lines[i].indent === indent && isItem(lines[i])) object[match[1]] = sequence(indent);
+      else object[match[1]] = null;
+    }
+    if (i < lines.length && lines[i].indent > indent) fail(lines[i], "thụt lề không hợp lệ");
+    return object;
+  }
+  function sequence(indent) {
+    const array = [];
+    while (i < lines.length && lines[i].indent === indent && isItem(lines[i])) {
+      const line = lines[i];
+      const rest = line.body === "-" ? "" : line.body.slice(2).trim();
+      if (rest === "") {
+        i++;
+        array.push(i < lines.length && lines[i].indent > indent ? block(lines[i].indent) : null);
+      } else if (KEY.test(rest) && !/^["'[{]/.test(rest)) {
+        const childIndent = indent + line.body.length - rest.length;
+        lines[i] = { ...line, indent: childIndent, body: rest };
+        array.push(mapping(childIndent));
+      } else {
+        i++;
+        array.push(scalarAt(line, rest));
+      }
+    }
+    if (i < lines.length && lines[i].indent > indent) fail(lines[i], "thụt lề không hợp lệ");
+    return array;
+  }
+  if (!lines.length) return {};
+  if (lines[0].indent !== 0) fail(lines[0], "dòng đầu không được thụt lề");
+  const result = mapping(0);
+  if (i < lines.length) fail(lines[i], "nội dung thừa ở cấp gốc");
+  return result;
+}
+
+// ---------------------------------------------------------------------------
+// Package, ledger và máy trạng thái.
+
+const WORKFLOW_DIR = ".agent-workflow";
+const STATES = [
+  "pending", "assigned", "submitted", "in_review", "returned", "awaiting_ci", "passed",
+  "ready_to_queue", "queued", "merged", "blocked", "needs_decision",
+];
+const HOLD = new Set(["blocked", "needs_decision"]);
+const TRANSITIONS = {
+  pending: ["assigned"],
+  assigned: ["submitted"],
+  returned: ["submitted"],
+  submitted: ["in_review"],
+  in_review: ["returned", "awaiting_ci", "passed", "ready_to_queue", "submitted"],
+  awaiting_ci: ["returned", "passed", "ready_to_queue", "submitted"],
+  passed: ["merged", "submitted"],
+  ready_to_queue: ["queued", "submitted"],
+  queued: ["merged", "returned", "submitted"],
+  merged: [],
+};
+const NEEDS_EVIDENCE = new Set(["awaiting_ci", "passed", "ready_to_queue", "merged"]);
+const VERIFY_STATUS = ["confirmed", "proposed", "unavailable"];
+const PACKAGE_KEYS = [
+  "schema_version", "id", "goal", "milestone", "lane", "depends", "owns", "reads", "out_of_scope",
+  "adr_path", "context", "environment", "ask_before", "verify", "done", "human_gate", "max_returns",
+];
+const SHA = /^[0-9a-f]{7,64}$/;
+
+function repositoryRoot(target) {
+  const dir = resolve(target);
+  const root = git(stat(dir)?.isDirectory() ? dir : dirname(dir), ["rev-parse", "--show-toplevel"]);
+  if (!root) throw new Error("NO_GIT_REPOSITORY: lệnh này cần chạy trong Git repository");
+  return realpathSync(root);
+}
+
+function pathProblem(value, { allowRoot = false } = {}) {
+  if (typeof value !== "string" || value === "") return "phải là chuỗi khác rỗng";
+  if (allowRoot && value === ".") return null;
+  if (value.startsWith("/") || /^[A-Za-z]:/.test(value)) return "phải là đường dẫn tương đối với root";
+  if (value.includes("\\")) return "dùng `/` thay vì `\\`";
+  if (/[*?[\]]/.test(value)) return "không dùng glob; ghi tên tệp hoặc thư mục kết thúc bằng `/`";
+  if (value.replace(/\/$/, "").split("/").some((part) => part === "" || part === "." || part === "..")) {
+    return "không chứa `.`, `..` hoặc `//`";
+  }
+  return null;
+}
+
+const arr = (value) => (Array.isArray(value) ? value : []);
+
+function overlaps(a, b) {
+  return a === b || (a.endsWith("/") && b.startsWith(a)) || (b.endsWith("/") && a.startsWith(b));
+}
+
+function scopeOverlap(first, second) {
+  const pairs = [];
+  for (const a of arr(first.owns)) for (const b of arr(second.owns)) if (overlaps(a, b)) pairs.push([a, b]);
+  return pairs;
+}
+
+function checkPackage(data, file, report) {
+  const error = (code, message) => report.errors.push({ code, file, message });
+  if (typeof data !== "object" || data === null || Array.isArray(data)) return error("INVALID_PACKAGE", "package phải là mapping");
+  for (const key of Object.keys(data)) {
+    if (!PACKAGE_KEYS.includes(key)) report.warnings.push({ code: "UNKNOWN_KEY", file, message: "khóa lạ `" + key + "`" });
+  }
+  const list = (key, { nonEmpty = false } = {}) => {
+    const value = data[key];
+    if ((value === undefined || value === null) && !nonEmpty) return [];
+    if (!Array.isArray(value)) { error("INVALID_FIELD", "`" + key + "` phải là list"); return []; }
+    if (nonEmpty && !value.length) error("EMPTY_FIELD", "`" + key + "` không được rỗng");
+    return value;
+  };
+  if (data.schema_version !== 1) error("INVALID_FIELD", "`schema_version` phải là 1");
+  if (typeof data.id !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(data.id)) error("INVALID_FIELD", "`id` không hợp lệ");
+  else if (!/^(.*\/)?([^/]+)\.ya?ml$/i.exec(file)[2].startsWith(data.id)) {
+    report.warnings.push({ code: "FILE_NAME", file, message: "nên đặt tên tệp là `" + data.id + ".yaml`" });
+  }
+  if (typeof data.goal !== "string" || !data.goal.trim()) error("EMPTY_FIELD", "`goal` phải mô tả kết quả cần đạt");
+  if (!["sequential", "parallel"].includes(data.lane)) error("INVALID_FIELD", "`lane` phải là `sequential` hoặc `parallel`");
+  for (const dep of list("depends")) if (typeof dep !== "string") error("INVALID_FIELD", "`depends` chỉ chứa package id");
+  const owns = list("owns", { nonEmpty: true });
+  const outOfScope = list("out_of_scope");
+  for (const [key, values] of [["owns", owns], ["out_of_scope", outOfScope], ["reads", list("reads")]]) {
+    for (const value of values) {
+      const problem = pathProblem(value);
+      if (problem) error("INVALID_PATH", "`" + key + "`: `" + value + "` " + problem);
+    }
+  }
+  for (const own of owns) {
+    for (const blocked of outOfScope) {
+      if (typeof own === "string" && typeof blocked === "string" && overlaps(own, blocked)) {
+        error("SCOPE_CONFLICT", "`owns` `" + own + "` chồng với `out_of_scope` `" + blocked + "`; `out_of_scope` được ưu tiên");
+      }
+    }
+  }
+  if (data.adr_path !== null && data.adr_path !== undefined) {
+    const problem = pathProblem(data.adr_path);
+    if (problem) error("INVALID_PATH", "`adr_path` " + problem);
+  }
+  for (const item of list("context")) {
+    if (typeof item?.path !== "string" || typeof item?.why !== "string") error("INVALID_FIELD", "mỗi mục `context` cần `path` và `why`");
+  }
+  list("environment");
+  list("ask_before");
+  const ids = new Set();
+  for (const item of list("verify", { nonEmpty: true })) {
+    if (typeof item !== "object" || item === null) { error("INVALID_VERIFY", "mỗi mục `verify` phải là mapping"); continue; }
+    for (const key of ["id", "cwd", "shell", "run", "source"]) {
+      if (typeof item[key] !== "string" || !item[key].trim()) error("INVALID_VERIFY", "`verify` `" + (item.id ?? "?") + "` thiếu `" + key + "`");
+    }
+    if (!VERIFY_STATUS.includes(item.status)) {
+      error("INVALID_VERIFY", "`verify` `" + (item.id ?? "?") + "`: `status` phải là " + VERIFY_STATUS.join(" | "));
+    } else if (item.status !== "confirmed") {
+      report.warnings.push({ code: "UNCONFIRMED_VERIFY", file, message: "`verify` `" + item.id + "` đang là `" + item.status + "`" });
+    }
+    const problem = pathProblem(item.cwd, { allowRoot: true });
+    if (typeof item.cwd === "string" && problem) error("INVALID_VERIFY", "`verify` `" + item.id + "`: `cwd` " + problem);
+    if (ids.has(item.id)) error("INVALID_VERIFY", "`verify` id `" + item.id + "` bị lặp");
+    ids.add(item.id);
+  }
+  for (const item of list("done", { nonEmpty: true })) {
+    const ok = (typeof item === "string" && item.trim()) || (typeof item?.criterion === "string" && typeof item?.evidence === "string");
+    if (!ok) error("INVALID_DONE", "mỗi mục `done` là chuỗi hoặc có `criterion` và `evidence`");
+  }
+  if (data.human_gate !== null && data.human_gate !== undefined && typeof data.human_gate !== "string") {
+    error("INVALID_FIELD", "`human_gate` là null hoặc mô tả điều kiện cần người duyệt");
+  }
+  if (!Number.isInteger(data.max_returns) || data.max_returns < 0) error("INVALID_FIELD", "`max_returns` phải là số nguyên ≥ 0");
+}
+
+function loadPackages(root, report) {
+  const packages = new Map();
+  const dir = join(root, WORKFLOW_DIR, "packages");
+  if (!stat(dir)?.isDirectory()) {
+    report.errors.push({ code: "NOT_SET_UP", file: repoPath(root, dir), message: "chưa có thư mục packages; chạy `setup --apply`" });
+    return packages;
+  }
+  const files = readdirSync(dir, { withFileTypes: true })
+    .filter((entry) => entry.isFile() && /\.ya?ml$/i.test(entry.name) && !entry.name.startsWith("_"))
+    .map((entry) => entry.name).sort();
+  for (const name of files) {
+    const file = repoPath(root, join(dir, name));
+    let data;
+    try {
+      data = parseYaml(readFileSync(join(dir, name), "utf8"));
+    } catch (error) {
+      report.errors.push({ code: "YAML_ERROR", file, message: error.message });
+      continue;
+    }
+    const before = report.errors.length;
+    checkPackage(data, file, report);
+    if (typeof data?.id !== "string") continue;
+    if (packages.has(data.id)) {
+      report.errors.push({ code: "DUPLICATE_PACKAGE", file, message: "id `" + data.id + "` đã có ở " + packages.get(data.id).file });
+      continue;
+    }
+    packages.set(data.id, { file, data, valid: report.errors.length === before });
+  }
+  for (const [id, { file, data }] of packages) {
+    for (const dep of arr(data.depends)) {
+      if (dep === id) report.errors.push({ code: "SELF_DEPENDENCY", file, message: "`" + id + "` phụ thuộc chính nó" });
+      else if (!packages.has(dep)) report.errors.push({ code: "UNKNOWN_DEPENDENCY", file, message: "không tìm thấy package `" + dep + "`" });
+    }
+  }
+  const color = new Map();
+  const visit = (id, path) => {
+    color.set(id, 1);
+    for (const dep of arr(packages.get(id).data.depends)) {
+      if (!packages.has(dep) || dep === id) continue;
+      if (color.get(dep) === 1) {
+        const cycle = [...path.slice(path.indexOf(dep)), dep];
+        report.errors.push({ code: "DEPENDENCY_CYCLE", file: packages.get(id).file, message: cycle.join(" → ") });
+      } else if (!color.has(dep)) visit(dep, [...path, dep]);
+    }
+    color.set(id, 2);
+  };
+  for (const id of packages.keys()) if (!color.has(id)) visit(id, [id]);
+  return packages;
+}
+
+function freshState() {
+  return {
+    state: "pending", version: 0, holds_scope: false, return_count: 0, ci_return_count: 0, review_round: 0,
+    package_revision: null, base_sha: null, head_sha: null, reviewed_head: null, merge_sha: null,
+    resume_to: null, reason: null, last_event_at: null,
+  };
+}
+
+function activeOthers(states, packages, id) {
+  return [...states].filter(([other, st]) => other !== id && st.holds_scope && st.state !== "merged")
+    .map(([other]) => ({ id: other, data: packages.get(other)?.data ?? {} }));
+}
+
+function eventProblems(ev, packages, states, eventIds) {
+  const problems = [];
+  const need = (cond, message) => { if (!cond) problems.push(message); };
+  if (typeof ev !== "object" || ev === null || Array.isArray(ev)) return ["event phải là JSON object"];
+  for (const key of ["event_id", "package_id", "operation_id", "from", "to", "package_revision"]) {
+    need(typeof ev[key] === "string" && ev[key] !== "", "thiếu `" + key + "`");
+  }
+  for (const key of ["expected_revision", "review_round"]) need(Number.isInteger(ev[key]), "`" + key + "` phải là số nguyên");
+  if (problems.length) return problems;
+  if (eventIds.has(ev.event_id)) return ["`event_id` `" + ev.event_id + "` đã ghi trước đó"];
+  const pkg = packages.get(ev.package_id);
+  if (!pkg) return ["không có package `" + ev.package_id + "`"];
+  const st = states.get(ev.package_id);
+  if (ev.expected_revision !== st.version) {
+    return ["`expected_revision` = " + ev.expected_revision + " nhưng ledger đang ở " + st.version + " (report cũ hoặc trùng)"];
+  }
+  if (ev.from !== st.state) return ["`from` = `" + ev.from + "` nhưng trạng thái hiện tại là `" + st.state + "`"];
+  if (!STATES.includes(ev.to)) return ["`to` = `" + ev.to + "` không phải trạng thái hợp lệ"];
+  for (const key of ["base_sha", "head_sha", "merge_sha"]) {
+    need(ev[key] === undefined || ev[key] === null || SHA.test(ev[key]), "`" + key + "` không phải SHA");
+  }
+  if (HOLD.has(ev.to)) {
+    need(st.state !== "merged", "package đã merged");
+    need(typeof ev.reason === "string" && ev.reason.trim(), "chuyển sang `" + ev.to + "` cần `reason`");
+    need(STATES.includes(ev.resume_to) && !HOLD.has(ev.resume_to) && ev.resume_to !== "merged",
+      "cần `resume_to` là trạng thái sẽ quay lại");
+  } else if (HOLD.has(st.state)) {
+    need(ev.to === st.resume_to, "đang `" + st.state + "`, chỉ được quay lại `" + st.resume_to + "`");
+  } else {
+    need(TRANSITIONS[st.state].includes(ev.to), "không được chuyển `" + st.state + "` → `" + ev.to + "`");
+  }
+  const changingRevision = st.package_revision && ev.package_revision !== st.package_revision;
+  need(!changingRevision || HOLD.has(ev.to) || ev.to === "assigned",
+    "`package_revision` đổi từ `" + st.package_revision + "`; ghi `needs_decision` rồi giao lại (`assigned`)");
+  const expectedRound = ev.to === "in_review" ? st.review_round + 1 : st.review_round;
+  need(ev.review_round === expectedRound, "`review_round` phải là " + expectedRound);
+  const data = pkg.data;
+  if (ev.to === "assigned") {
+    need(typeof ev.base_sha === "string", "giao gói cần `base_sha`");
+    for (const dep of arr(data.depends)) {
+      need(states.get(dep)?.state === "merged", "dependency `" + dep + "` chưa merged");
+    }
+    if (data.human_gate) need(typeof ev.human_gate_approved_by === "string" && ev.human_gate_approved_by.trim(),
+      "package có `human_gate`; cần `human_gate_approved_by`");
+    for (const other of activeOthers(states, packages, ev.package_id)) {
+      need(data.lane !== "sequential" && other.data.lane !== "sequential",
+        "`" + other.id + "` đang chạy; gói `sequential` không chạy song song");
+      for (const [a, b] of scopeOverlap(data, other.data)) {
+        problems.push("`owns` `" + a + "` chồng với `" + b + "` của `" + other.id + "` đang chạy");
+      }
+    }
+  }
+  if (ev.to === "submitted") need(typeof ev.head_sha === "string", "bàn giao cần `head_sha`");
+  if (ev.to === "in_review") need(ev.head_sha === st.head_sha, "review phải ở đúng head `" + st.head_sha + "`");
+  if (st.state === "in_review" && ev.to === "returned") {
+    need(st.return_count < data.max_returns,
+      "đã dùng hết " + data.max_returns + " lượt trả về; chuyển `needs_decision`");
+  }
+  if (st.state === "in_review" && ["awaiting_ci", "passed", "ready_to_queue"].includes(ev.to)) {
+    need(ev.head_sha === st.head_sha, "verdict pass phải gắn với head đã review `" + st.head_sha + "`");
+  }
+  if (NEEDS_EVIDENCE.has(ev.to)) need(Array.isArray(ev.evidence) && ev.evidence.length, "`" + ev.to + "` cần `evidence`");
+  if (ev.to === "merged") need(typeof ev.merge_sha === "string", "chỉ ghi `merged` khi có `merge_sha` từ nhà cung cấp");
+  return problems;
+}
+
+function applyEvent(ev, st) {
+  const from = st.state;
+  st.version++;
+  st.state = ev.to;
+  st.last_event_at = ev.at ?? st.last_event_at;
+  st.package_revision = ev.package_revision;
+  st.review_round = ev.review_round;
+  if (HOLD.has(ev.to)) {
+    st.resume_to = ev.resume_to;
+    st.reason = ev.reason;
+    return;
+  }
+  st.resume_to = null;
+  st.reason = null;
+  if (ev.to === "assigned") {
+    st.holds_scope = true;
+    st.base_sha = ev.base_sha;
+    st.head_sha = null;
+    st.reviewed_head = null;
+  }
+  if (ev.to === "submitted") {
+    st.head_sha = ev.head_sha;
+    st.reviewed_head = null;
+  }
+  if (ev.to === "in_review") st.reviewed_head = st.head_sha;
+  if (ev.to === "returned") {
+    if (from === "in_review") st.return_count++;
+    else st.ci_return_count++;
+  }
+  if (ev.to === "merged") {
+    st.merge_sha = ev.merge_sha;
+    st.holds_scope = false;
+  }
+}
+
+function replay(root, packages, report) {
+  const states = new Map([...packages.keys()].map((id) => [id, freshState()]));
+  const eventIds = new Set();
+  const file = repoPath(root, join(root, WORKFLOW_DIR, "ledger.jsonl"));
+  const path = join(root, WORKFLOW_DIR, "ledger.jsonl");
+  if (!stat(path)?.isFile()) {
+    report.warnings.push({ code: "LEDGER_MISSING", file, message: "chưa có ledger; mọi gói đang `pending`" });
+    return { states, eventIds };
+  }
+  readFileSync(path, "utf8").split(/\r?\n/).forEach((line, index) => {
+    if (!line.trim()) return;
+    const where = file + ":" + (index + 1);
+    let ev;
+    try {
+      ev = JSON.parse(line);
+    } catch {
+      report.errors.push({ code: "LEDGER_JSON", file: where, message: "dòng không phải JSON" });
+      return;
+    }
+    const problems = eventProblems(ev, packages, states, eventIds);
+    if (problems.length) {
+      for (const message of problems) report.errors.push({ code: "LEDGER_EVENT", file: where, message });
+      return;
+    }
+    eventIds.add(ev.event_id);
+    applyEvent(ev, states.get(ev.package_id));
+  });
+  return { states, eventIds };
+}
+
+function load(target) {
+  const root = repositoryRoot(target);
+  const report = { errors: [], warnings: [] };
+  const packages = loadPackages(root, report);
+  const { states, eventIds } = replay(root, packages, report);
+  return { root, report, packages, states, eventIds };
+}
+
+function validate(target) {
+  const { root, report, packages } = load(target);
+  const ids = [...packages.keys()];
+  for (let a = 0; a < ids.length; a++) {
+    for (let b = a + 1; b < ids.length; b++) {
+      const pairs = scopeOverlap(packages.get(ids[a]).data, packages.get(ids[b]).data);
+      if (pairs.length) {
+        report.warnings.push({
+          code: "SCOPE_OVERLAP", file: packages.get(ids[a]).file,
+          message: "`" + ids[a] + "` và `" + ids[b] + "` chồng scope (" + pairs.map((p) => p.join(" ~ ")).join(", ") + "); không chạy cùng lúc",
+        });
+      }
+    }
+  }
+  return { repository_root: root, packages: ids.length, valid: report.errors.length === 0, ...report };
+}
+
+function status(target) {
+  const { root, report, packages, states } = load(target);
+  const rows = [];
+  const ready = [];
+  for (const [id, st] of states) {
+    const data = packages.get(id).data;
+    const row = {
+      id, state: st.state, next_expected_revision: st.version, lane: data.lane,
+      review_round: st.review_round, returns: st.return_count + "/" + data.max_returns,
+      ci_returns: st.ci_return_count, package_revision: st.package_revision, head_sha: st.head_sha,
+      merge_sha: st.merge_sha, last_event_at: st.last_event_at,
+    };
+    if (HOLD.has(st.state)) Object.assign(row, { reason: st.reason, resume_to: st.resume_to });
+    if (st.state === "pending") {
+      const waiting = [];
+      for (const dep of arr(data.depends)) if (states.get(dep)?.state !== "merged") waiting.push("chờ `" + dep + "` merged");
+      if (!packages.get(id).valid) waiting.push("package chưa hợp lệ");
+      for (const other of activeOthers(states, packages, id)) {
+        if (data.lane === "sequential" || other.data.lane === "sequential") waiting.push("`" + other.id + "` đang chạy (sequential)");
+        else if (scopeOverlap(data, other.data).length) waiting.push("chồng scope với `" + other.id + "`");
+      }
+      if (data.human_gate) waiting.push("cần người duyệt: " + data.human_gate);
+      row.waiting_for = waiting;
+      if (!waiting.length) ready.push(id);
+    }
+    rows.push(row);
+  }
+  return { repository_root: root, packages: rows, ready_to_assign: ready, ...report };
+}
+
+function record(target, source) {
+  const root = repositoryRoot(target);
+  const dir = join(root, WORKFLOW_DIR);
+  if (!stat(dir)?.isDirectory()) throw new Error("NOT_SET_UP: chưa có " + WORKFLOW_DIR + "; chạy `setup --apply`");
+  const lockPath = join(dir, "ledger.lock");
+  let lock;
+  try {
+    lock = openSync(lockPath, "wx");
+  } catch (error) {
+    if (error.code === "EEXIST") throw new Error("LEDGER_LOCKED: có writer khác đang ghi. Chỉ xóa " + WORKFLOW_DIR + "/ledger.lock khi chắc chắn không còn writer nào.");
+    throw error;
+  }
+  try {
+    const ev = JSON.parse(readFileSync(source === "-" ? 0 : resolve(source), "utf8").replace(/^﻿/, ""));
+    if (typeof ev === "object" && ev !== null && !Array.isArray(ev)) {
+      ev.event_id ??= randomUUID();
+      ev.at ??= new Date().toISOString();
+    }
+    const { report, packages, states, eventIds } = load(root);
+    const ledgerErrors = report.errors.filter((item) => item.code.startsWith("LEDGER"));
+    if (ledgerErrors.length) {
+      return { recorded: false, reason: "ledger hiện có lỗi; sửa trước khi ghi tiếp", errors: ledgerErrors };
+    }
+    const pkg = packages.get(ev?.package_id);
+    if (pkg && !pkg.valid) {
+      return { recorded: false, reason: "package `" + ev.package_id + "` chưa hợp lệ", errors: report.errors.filter((item) => item.file === pkg.file) };
+    }
+    const problems = eventProblems(ev, packages, states, eventIds);
+    if (problems.length) return { recorded: false, errors: problems };
+    appendFileSync(join(dir, "ledger.jsonl"), JSON.stringify(ev) + "\n", "utf8");
+    applyEvent(ev, states.get(ev.package_id));
+    return { recorded: true, event: ev, state: states.get(ev.package_id) };
+  } finally {
+    closeSync(lock);
+    unlinkSync(lockPath);
+  }
+}
+
+const USAGE = "Usage: node workflow.mjs detect <target> | setup <target> [--apply] | validate <target>"
+  + " | status <target> | record <target> <event.json|->";
+
+try {
+  const [command, target, arg, ...extra] = process.argv.slice(2);
+  const ok = target && !extra.length && (
+    (["detect", "validate", "status"].includes(command) && arg === undefined)
+    || (command === "setup" && (arg === undefined || arg === "--apply"))
+    || (command === "record" && arg !== undefined));
+  if (!ok) throw new Error(USAGE);
+  const result = {
+    detect: () => detect(target),
+    setup: () => setup(target, arg === "--apply"),
+    validate: () => validate(target),
+    status: () => status(target),
+    record: () => record(target, arg),
+  }[command]();
   process.stdout.write(JSON.stringify(result, null, 2) + "\n");
+  if (result.valid === false || result.recorded === false || (command === "status" && result.errors.length)) {
+    process.exitCode = 1;
+  }
 } catch (error) {
   process.stderr.write(error.message + "\n");
   process.exitCode = 1;
