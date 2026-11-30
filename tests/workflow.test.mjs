@@ -60,6 +60,7 @@ test("init xem trước, áp dụng, rồi giữ nguyên file đã có", () => w
   assert.equal(action(".github/pull_request_template.md"), "created");
   assert.match(readFileSync(join(dir, ".github/workflows/agent-workflow.yml"), "utf8"), /merge_group:/);
   assert.match(applied.next.join(" "), /Require branches to be up to date/);
+  assert.match(applied.next.join(" "), /branches\/main --jq \.protected/);
   assert.equal(readFileSync(join(dir, "CLAUDE.md"), "utf8"), "# của dự án\n");
   assert.match(readFileSync(join(dir, "docs/agents.md"), "utf8"), /agent-workflow 3\.0\.0/);
   JSON.parse(readFileSync(join(dir, ".claude/settings.json"), "utf8"));

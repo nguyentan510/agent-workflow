@@ -428,6 +428,7 @@ function init(target, apply) {
   });
   const next = [
     "Bật branch protection cho nhánh chính: required checks gồm CI dự án, `scope`, `review-gate`; bật auto-merge; thêm CODEOWNERS cho .github/, .claude/, CLAUDE.md, work/ và bật \"Require review from Code Owners\".",
+    "Kiểm cài đặt đã có hiệu lực: gh api repos/<owner>/<repo>/branches/main --jq .protected phải là true; gh api repos/<owner>/<repo> --jq .allow_auto_merge phải là true. Trên Claude Code cloud chỉ chủ dự án đổi được các cài đặt này.",
     "Không bật \"Require branches to be up to date\": merge nhánh chính vào PR làm mất `review-pass`. Cần kiểm trên nhánh chính mới nhất thì dùng merge queue; workflow đã chạy với `merge_group`.",
     "Điền mục Ủy quyền trong CLAUDE.md; nếu CLAUDE.md đã có, chép mục đó từ assets/claude-md.md của skill.",
   ];

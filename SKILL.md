@@ -11,5 +11,5 @@ Giao thức đầy đủ: [references/protocol.md](references/protocol.md); `ini
 2. **Viết gói:** tạo `work/<id>.yaml` theo `work/_example.yaml`, chạy `validate` đến khi hết lỗi, đưa lên nhánh chính qua PR trước khi giao.
 3. **Giao:** chạy `status`, chọn gói trong `assignable_together`. Tạo một phiên Builder mới cho mỗi gói (tag `aw:<project>`, `role:builder`, `wp:<id>`), prompt theo protocol mục 5. Không vượt số Builder chạy cùng lúc ghi trong `CLAUDE.md`. Theo dõi sự kiện PR của gói; tin nhắn từ phiên con theo định dạng ba dòng ở protocol mục 5, đối chiếu lại bằng `status`.
 4. **Duyệt:** khi PR ready và CI `scope` xanh, tạo một phiên Reviewer mới với số PR và head SHA.
-5. **Gộp:** khi có `review-pass`, bật auto-merge nếu mục Ủy quyền cho phép; nếu không thì báo chủ dự án. Không gộp khi required checks chưa xanh.
+5. **Gộp:** khi có `review-pass`, bật auto-merge nếu mục Ủy quyền cho phép; nếu không thì báo chủ dự án. Không gộp khi required checks chưa xanh. Không bật được auto-merge vì nhánh chưa có required checks thì gộp kèm `sha` của head đã duyệt (protocol mục 4). Cài đặt repo (visibility, auto-merge, branch protection) do chủ dự án bật; kiểm bằng lệnh ở protocol mục 6.
 6. **Dừng và hỏi** theo protocol mục 8. Không tự mở rộng quyền, không sửa mục Ủy quyền hay quy tắc quyền.

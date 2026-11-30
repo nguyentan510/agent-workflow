@@ -54,7 +54,7 @@ Suy ra từ GitHub bằng `status`, không ghi tay:
 2. **Làm.** Builder tạo branch `wp/<id>` từ nhánh chính, sửa trong `owns`, chạy mọi lệnh `verify`, mở PR **nháp**, rồi chuyển ready khi xong. Mô tả PR theo `.github/pull_request_template.md`: gói, việc đã làm, quyết định, điều chưa chắc, mã thoát của từng lệnh `verify`. Builder không subscribe sự kiện PR; Orchestrator nhận sự kiện đó.
 3. **Duyệt.** Khi PR ready và CI `scope` xanh, Orchestrator tạo phiên Reviewer mới. Reviewer checkout đúng head của PR, chạy lại `verify`, đối chiếu từng mục `done`, viết một bình luận theo mục 5, rồi gắn đúng một label.
 4. **Sửa.** `changes-requested`: Orchestrator nhắn Builder (hoặc tạo Builder mới) sửa theo bình luận, gỡ label, rồi lặp lại bước 3. Trả về quá 2 lần thì hỏi chủ dự án.
-5. **Gộp.** `review-pass`: Orchestrator bật auto-merge nếu mục Ủy quyền cho phép; nếu không, báo chủ dự án. GitHub chỉ gộp khi mọi required check xanh trên head cuối.
+5. **Gộp.** `review-pass`: Orchestrator bật auto-merge nếu mục Ủy quyền cho phép; nếu không, báo chủ dự án. GitHub chỉ gộp khi mọi required check xanh trên head cuối. Nhánh chính chưa có required checks thì GitHub từ chối bật auto-merge (HTTP 422, "clean status"); khi đó Orchestrator chỉ gộp sau khi tự đọc thấy `test`, `scope`, `review-gate` xanh trên head đã duyệt, và luôn gộp kèm head đó: `gh api -X PUT repos/<owner>/<repo>/pulls/<n>/merge -f merge_method=squash -f sha=<head đã duyệt>`. GitHub từ chối nếu head đã đổi.
 
 Đẩy commit mới lên PR làm workflow tự gỡ `review-pass`; phải duyệt lại.
 
@@ -125,6 +125,15 @@ Hai job chạy cả trong merge queue (sự kiện `merge_group`): chúng tìm P
 Chủ dự án bật branch protection cho nhánh chính: bắt buộc PR, required checks gồm CI của dự án, `scope` và `review-gate`; bật auto-merge cho repo; không bật "Require branches to be up to date" (dùng merge queue nếu cần); thêm CODEOWNERS cho `.github/`, `.claude/`, `CLAUDE.md`, `work/` để các file này luôn cần người duyệt.
 
 Thiếu branch protection thì cổng gộp chỉ dựa vào kỷ luật của Orchestrator; ghi rõ điều này trong `CLAUDE.md`.
+
+Kiểm cài đặt có hiệu lực, không tin vào việc đã bấm lưu:
+
+```
+gh api repos/<owner>/<repo>/branches/main --jq '{protected, checks: .protection.required_status_checks.contexts}'
+gh api repos/<owner>/<repo> --jq '{visibility, allow_auto_merge}'
+```
+
+Trên Claude Code cloud, proxy chặn agent ghi cài đặt repo (HTTP 403): visibility, auto-merge, branch protection và ruleset chỉ chủ dự án bật được. Repo riêng tư trên gói GitHub Free không có branch protection, và phút Actions của repo riêng tư tính vào tài khoản; job không khởi động với annotation về thanh toán là lỗi tài khoản, không phải lỗi PR.
 
 ## 7. Quyền
 
