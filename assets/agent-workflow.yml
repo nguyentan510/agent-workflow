@@ -1,0 +1,61 @@
+# Sinh bởi agent-workflow 3.0.0. Cổng gộp cho PR từ branch wp/<id>.
+# Đặt `scope` và `review-gate` làm required checks của nhánh chính.
+# PR khác (không bắt đầu bằng wp/) bỏ qua hai job này.
+name: agent-workflow
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review, labeled, unlabeled]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  scope:
+    if: startsWith(github.head_ref, 'wp/')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      # Chạy script và đọc file gói từ nhánh chính, để PR không tự nới phạm vi của mình.
+      - name: Mọi file đổi phải nằm trong owns
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_REF: ${{ github.head_ref }}
+        run: |
+          git show "origin/$BASE_REF:.github/agent-workflow.mjs" > "$RUNNER_TEMP/agent-workflow.mjs"
+          node "$RUNNER_TEMP/agent-workflow.mjs" check-scope . "$HEAD_REF" --base "origin/$BASE_REF" --head HEAD
+
+  review-gate:
+    if: startsWith(github.head_ref, 'wp/')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Commit mới làm mất hiệu lực review-pass
+        if: github.event.action == 'synchronize' && contains(github.event.pull_request.labels.*.name, 'review-pass')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: gh api -X DELETE "repos/$REPO/issues/$PR/labels/review-pass"
+      - name: Cần review-pass và bình luận review khớp đúng head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          ACTION: ${{ github.event.action }}
+          HAS_PASS: ${{ contains(github.event.pull_request.labels.*.name, 'review-pass') }}
+        run: |
+          if [ "$ACTION" = "synchronize" ] || [ "$HAS_PASS" != "true" ]; then
+            echo "Chưa có label review-pass cho head $HEAD_SHA"; exit 1
+          fi
+          last=$(gh api --paginate "repos/$REPO/issues/$PR/comments?per_page=100" \
+            --jq '.[] | .body | split("\n")[0] | select(startswith("review:"))' | tail -n 1)
+          if [ "$last" != "review: pass @ $HEAD_SHA" ]; then
+            echo "Bình luận review cuối là '$last'; cần 'review: pass @ $HEAD_SHA'"; exit 1
+          fi
