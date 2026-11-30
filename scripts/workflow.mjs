@@ -139,25 +139,113 @@ function detect(target) {
   };
 }
 
-const asset = (name) => () => readFileSync(new URL("../assets/" + name, import.meta.url), "utf8");
-const scaffold = [
-  ["docs/agents.md", asset("agents.project.md")],
-  [".agent-workflow/project.json", () => JSON.stringify({
-    schema_version: 1, base_branch: null, capabilities: {}, checks: [],
-  }, null, 2) + "\n"],
-  [".agent-workflow/ledger.jsonl", () => ""],
-  [".agent-workflow/.gitignore", () => "ledger.lock\n"],
-  [".agent-workflow/packages/_template.yaml", asset("package.template.yaml")],
-  [".agent-workflow/packages/_example.yaml", asset("package.example.yaml")],
-  [".agent-workflow/templates/handoff.yaml", asset("handoff.template.yaml")],
-  [".agent-workflow/templates/review.yaml", asset("review.template.yaml")],
-];
+// ---------------------------------------------------------------------------
+// Cấu hình dự án: `agent-workflow.json` ở root repo, phần máy đọc được của lớp ghi đè.
+// Phần văn xuôi (ngôn ngữ, quy tắc riêng) nằm trong CLAUDE.md của dự án.
 
-function setup(target, apply) {
+export const SKILL_VERSION = "2.0.0";
+const CONFIG_FILE = "agent-workflow.json";
+const DEFAULT_CONFIG = {
+  schema_version: 1,
+  skill_version: SKILL_VERSION,
+  project: null,
+  workflow_dir: ".agent-workflow",
+  remote: "origin",
+  base_branch: "main",
+  enum_style: "snake",
+  lanes: ["A", "B", "C"],
+  models: {
+    orchestrator: { model: "claude-opus-5-5", effort: "medium" },
+    builder: { model: "claude-sonnet-5-5", effort: "medium" },
+    reviewer: { model: "claude-sonnet-5-5", effort: "medium" },
+  },
+  sequential_slot: 1,
+  session_reset: { builder_max_packages: 3, reviewer_max_reviews: 5, on_auto_compaction: true },
+  state_write: "pr",
+  state_paths: [],
+  checks: [],
+  capabilities: {},
+};
+const ROLES = ["orchestrator", "builder", "reviewer"];
+const MODEL_ALIASES = ["opus", "sonnet", "haiku", "fable"];
+
+function readConfig(root, report) {
+  const path = join(root, CONFIG_FILE);
+  if (!stat(path)?.isFile()) {
+    report?.warnings.push({ code: "CONFIG_MISSING", file: CONFIG_FILE, message: "chưa có cấu hình; dùng mặc định" });
+    return structuredClone(DEFAULT_CONFIG);
+  }
+  let data;
+  try {
+    data = JSON.parse(readFileSync(path, "utf8").replace(/^﻿/, ""));
+  } catch {
+    report?.errors.push({ code: "CONFIG_JSON", file: CONFIG_FILE, message: "không phải JSON hợp lệ" });
+    return structuredClone(DEFAULT_CONFIG);
+  }
+  const config = { ...structuredClone(DEFAULT_CONFIG), ...data };
+  const error = (message) => report?.errors.push({ code: "CONFIG_INVALID", file: CONFIG_FILE, message });
+  if (!["snake", "kebab"].includes(config.enum_style)) error("`enum_style` phải là `snake` hoặc `kebab`");
+  if (typeof config.project !== "string" || !/^[a-z0-9][a-z0-9._-]*$/.test(config.project)) {
+    error("`project` phải là tên ngắn viết thường, dùng làm tiền tố tên phiên");
+  }
+  const dirProblem = pathProblem(config.workflow_dir);
+  if (dirProblem) error("`workflow_dir` " + dirProblem);
+  if (!Array.isArray(config.lanes) || !config.lanes.length || config.lanes.some((lane) => typeof lane !== "string" || lane === "sequential")) {
+    error("`lanes` là list tên làn khác rỗng, không chứa `sequential`");
+  }
+  if (!["direct", "pr"].includes(config.state_write)) error("`state_write` phải là `direct` hoặc `pr`");
+  for (const role of ROLES) {
+    const entry = config.models?.[role];
+    const model = entry?.model;
+    if (typeof model !== "string") { error("`models." + role + ".model` bị thiếu"); continue; }
+    if (!model.startsWith("claude-") && !MODEL_ALIASES.includes(model)) {
+      report?.errors.push({ code: "CROSS_MODEL", file: CONFIG_FILE, message: "`models." + role + "` = `" + model + "`: chỉ dùng model Claude" });
+    }
+  }
+  return config;
+}
+
+// Enum lưu nội bộ ở dạng snake_case; dự án chọn cách viết trong file qua `enum_style`.
+const toCanon = (value) => (typeof value === "string" ? value.replace(/-/g, "_") : value);
+function toStyle(config, value) {
+  return typeof value === "string" && config.enum_style === "kebab" ? value.replace(/_/g, "-") : value;
+}
+function styleMessage(config, message) {
+  if (config.enum_style !== "kebab") return message;
+  return message.replace(/`([a-z]+(?:_[a-z]+)+)`/g, (match, word) => (STATES.includes(word) ? "`" + toStyle(config, word) + "`" : match));
+}
+
+const asset = (name) => () => readFileSync(new URL("../assets/" + name, import.meta.url), "utf8");
+
+function scaffold(config) {
+  const dir = config.workflow_dir;
+  const protocol = readFileSync(new URL("../references/protocol.md", import.meta.url), "utf8");
+  return [
+    [CONFIG_FILE, () => JSON.stringify(config, null, 2) + "\n"],
+    ["docs/agents.md", () => "<!-- Sinh từ skill agent-workflow " + SKILL_VERSION
+      + ". Tệp này là giao thức của dự án; ghi đè đặt trong CLAUDE.md và " + CONFIG_FILE + ". -->\n\n" + protocol],
+    [dir + "/events.jsonl", () => ""],
+    [dir + "/.gitignore", () => "events.lock\n"],
+    [dir + "/packages/_template.yaml", asset("package.template.yaml")],
+    [dir + "/packages/_example.yaml", asset("package.example.yaml")],
+    [dir + "/templates/handoff.md", asset("handoff.template.md")],
+    [dir + "/templates/review.md", asset("review.template.md")],
+    [dir + "/templates/claude-md-overrides.md", asset("claude-md-overrides.md")],
+  ];
+}
+
+function setup(target, apply, project) {
   const detected = detect(target);
   const root = detected.repository_root;
   if (!root) throw new Error("NO_GIT_REPOSITORY: setup requires a Git repository");
-  const actions = scaffold.map(([path, contents]) => {
+  const report = { errors: [], warnings: [] };
+  const existing = stat(join(root, CONFIG_FILE))?.isFile();
+  const config = existing ? readConfig(root, report) : { ...structuredClone(DEFAULT_CONFIG), project: project ?? null };
+  if (!existing && !project) {
+    throw new Error("PROJECT_REQUIRED: lần setup đầu cần `--project <tên>` (tiền tố tên phiên, ví dụ okol)");
+  }
+  if (report.errors.length) throw new Error("CONFIG_INVALID: " + report.errors.map((e) => e.message).join("; "));
+  const actions = scaffold(config).map(([path, contents]) => {
     const fullPath = join(root, path);
     for (const dir of chain(root, dirname(fullPath))) {
       const entry = stat(dir);
@@ -175,10 +263,12 @@ function setup(target, apply) {
   }
   return {
     repository_root: root,
+    skill_version: SKILL_VERSION,
     mode: apply ? "applied" : "preview",
     files: actions.map(({ path, content }) => ({
       path, action: content === null ? "preserve" : apply ? "created" : "create",
     })),
+    next: "Gộp nội dung " + config.workflow_dir + "/templates/claude-md-overrides.md vào CLAUDE.md của dự án.",
     blockers: detected.blockers,
   };
 }
@@ -305,9 +395,10 @@ function parseYaml(text) {
 }
 
 // ---------------------------------------------------------------------------
-// Package, ledger và máy trạng thái.
+// Package, sổ event và máy trạng thái.
 
-const WORKFLOW_DIR = ".agent-workflow";
+// Cấu hình của lần chạy hiện tại; `load` nạp từ repo.
+let CONFIG = structuredClone(DEFAULT_CONFIG);
 const STATES = [
   "pending", "assigned", "submitted", "in_review", "returned", "awaiting_ci", "passed",
   "ready_to_queue", "queued", "merged", "cancelled", "blocked", "needs_decision",
@@ -410,7 +501,9 @@ function checkPackage(data, file, report) {
     report.warnings.push({ code: "FILE_NAME", file, message: "nên đặt tên tệp là `" + data.id + ".yaml`" });
   }
   if (typeof data.goal !== "string" || !data.goal.trim()) error("EMPTY_FIELD", "`goal` phải mô tả kết quả cần đạt");
-  if (!["sequential", "parallel"].includes(data.lane)) error("INVALID_FIELD", "`lane` phải là `sequential` hoặc `parallel`");
+  if (data.lane !== "sequential" && !CONFIG.lanes.includes(data.lane)) {
+    error("INVALID_FIELD", "`lane` phải là `sequential` hoặc một làn trong cấu hình: " + CONFIG.lanes.join(", "));
+  }
   for (const dep of list("depends")) if (typeof dep !== "string") error("INVALID_FIELD", "`depends` chỉ chứa package id");
   const owns = list("owns", { nonEmpty: true });
   const outOfScope = list("out_of_scope");
@@ -464,7 +557,7 @@ function checkPackage(data, file, report) {
 
 function loadPackages(root, report) {
   const packages = new Map();
-  const dir = join(root, WORKFLOW_DIR, "packages");
+  const dir = join(root, CONFIG.workflow_dir, "packages");
   if (!stat(dir)?.isDirectory()) {
     report.errors.push({ code: "NOT_SET_UP", file: repoPath(root, dir), message: "chưa có thư mục packages; chạy `setup --apply`" });
     return packages;
@@ -535,8 +628,11 @@ function activeOthers(states, packages, id) {
     .map(([other]) => ({ id: other, data: packages.get(other)?.data ?? {} }));
 }
 
+// Gói `sequential` chạy một mình; mỗi làn có đúng một Builder nên mỗi làn chỉ một gói chạy cùng lúc.
 function laneConflict(first, second) {
-  return first.lane === "sequential" || second.lane === "sequential";
+  if (first.lane === "sequential" || second.lane === "sequential") return "sequential";
+  if (first.lane === second.lane) return "lane";
+  return null;
 }
 
 function eventProblems(ev, packages, states, eventIds) {
@@ -553,7 +649,7 @@ function eventProblems(ev, packages, states, eventIds) {
   if (!pkg) return ["không có package `" + ev.package_id + "`"];
   const st = states.get(ev.package_id);
   if (ev.expected_revision !== st.version) {
-    return ["`expected_revision` = " + ev.expected_revision + " nhưng ledger đang ở " + st.version + " (report cũ hoặc trùng)"];
+    return ["`expected_revision` = " + ev.expected_revision + " nhưng sổ event đang ở " + st.version + " (report cũ hoặc trùng)"];
   }
   if (ev.from !== st.state) return ["`from` = `" + ev.from + "` nhưng trạng thái hiện tại là `" + st.state + "`"];
   if (TERMINAL.has(st.state)) return ["package đã `" + st.state + "`, không ghi thêm event"];
@@ -589,7 +685,10 @@ function eventProblems(ev, packages, states, eventIds) {
     if (data.human_gate) need(typeof ev.human_gate_approved_by === "string" && ev.human_gate_approved_by.trim(),
       "package có `human_gate`; cần `human_gate_approved_by`");
     for (const other of activeOthers(states, packages, ev.package_id)) {
-      need(!laneConflict(data, other.data), "`" + other.id + "` đang chạy; gói `sequential` không chạy song song");
+      const lane = laneConflict(data, other.data);
+      need(!lane, lane === "lane"
+        ? "`" + other.id + "` đang chạy trên làn `" + data.lane + "`; mỗi làn một gói"
+        : "`" + other.id + "` đang chạy; gói `sequential` không chạy song song");
       for (const [a, b] of scopeOverlap(data, other.data)) {
         problems.push("scope `" + a + "` chồng với `" + b + "` của `" + other.id + "` đang chạy");
       }
@@ -661,28 +760,48 @@ function applyEvent(ev, st) {
   }
 }
 
+function eventsPath(root) {
+  return join(root, CONFIG.workflow_dir, "events.jsonl");
+}
+
+// Đưa event về enum nội bộ (snake_case); báo lỗi nếu viết sai kiểu dự án đã chọn.
+function normalizeEvent(raw) {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return { ev: raw, problems: [] };
+  const ev = { ...raw };
+  const problems = [];
+  for (const key of ["from", "to", "resume_to"]) {
+    const value = raw[key];
+    if (typeof value !== "string") continue;
+    const wrong = CONFIG.enum_style === "kebab" ? value.includes("_") : value.includes("-");
+    if (wrong) problems.push("`" + key + "` = `" + value + "` sai kiểu enum `" + CONFIG.enum_style + "` của dự án");
+    ev[key] = toCanon(value);
+  }
+  return { ev, problems };
+}
+
 function replay(root, packages, report) {
   const states = new Map([...packages.keys()].map((id) => [id, freshState()]));
   const eventIds = new Set();
-  const file = repoPath(root, join(root, WORKFLOW_DIR, "ledger.jsonl"));
-  const path = join(root, WORKFLOW_DIR, "ledger.jsonl");
+  const path = eventsPath(root);
+  const file = repoPath(root, path);
   if (!stat(path)?.isFile()) {
-    report.warnings.push({ code: "LEDGER_MISSING", file, message: "chưa có ledger; mọi gói đang `pending`" });
+    report.warnings.push({ code: "EVENTS_MISSING", file, message: "chưa có sổ event; mọi gói đang `pending`" });
     return { states, eventIds };
   }
   readFileSync(path, "utf8").split(/\r?\n/).forEach((line, index) => {
     if (!line.trim()) return;
     const where = file + ":" + (index + 1);
-    let ev;
+    let raw;
     try {
-      ev = JSON.parse(line);
+      raw = JSON.parse(line);
     } catch {
-      report.errors.push({ code: "LEDGER_JSON", file: where, message: "dòng không phải JSON" });
+      report.errors.push({ code: "EVENT_JSON", file: where, message: "dòng không phải JSON" });
       return;
     }
-    const problems = eventProblems(ev, packages, states, eventIds);
+    const { ev, problems: styleProblems } = normalizeEvent(raw);
+    const problems = [...styleProblems, ...eventProblems(ev, packages, states, eventIds)];
     if (problems.length) {
-      for (const message of problems) report.errors.push({ code: "LEDGER_EVENT", file: where, message });
+      for (const message of problems) report.errors.push({ code: "EVENT_INVALID", file: where, message: styleMessage(CONFIG, message) });
       return;
     }
     eventIds.add(ev.event_id);
@@ -694,9 +813,25 @@ function replay(root, packages, report) {
 function load(target) {
   const root = repositoryRoot(target);
   const report = { errors: [], warnings: [] };
+  CONFIG = readConfig(root, report);
+  if (CONFIG.skill_version !== SKILL_VERSION) {
+    report.warnings.push({
+      code: "SKILL_VERSION", file: CONFIG_FILE,
+      message: "dự án dựng từ skill " + CONFIG.skill_version + ", script là " + SKILL_VERSION + "; so docs/agents.md với protocol mới",
+    });
+  }
   const packages = loadPackages(root, report);
   const { states, eventIds } = replay(root, packages, report);
   return { root, report, packages, states, eventIds };
+}
+
+function shown(st) {
+  return {
+    ...st,
+    state: toStyle(CONFIG, st.state),
+    held_from: toStyle(CONFIG, st.held_from),
+    resume_to: toStyle(CONFIG, st.resume_to),
+  };
 }
 
 function validate(target) {
@@ -713,7 +848,7 @@ function validate(target) {
       }
     }
   }
-  return { repository_root: root, packages: ids.length, valid: report.errors.length === 0, ...report };
+  return { repository_root: root, skill_version: SKILL_VERSION, packages: ids.length, valid: report.errors.length === 0, ...report };
 }
 
 function status(target) {
@@ -723,12 +858,15 @@ function status(target) {
   for (const [id, st] of states) {
     const data = packages.get(id).data;
     const row = {
-      id, state: st.state, next_expected_revision: st.version, lane: data.lane,
+      id, state: toStyle(CONFIG, st.state), next_expected_revision: st.version, lane: data.lane,
+      session: sessionName(data, "builder"),
       review_round: st.review_round, returns: st.return_count + "/" + data.max_returns,
       ci_returns: st.ci_return_count, package_revision: st.package_revision, head_sha: st.head_sha,
       merge_sha: st.merge_sha, last_event_at: st.last_event_at,
     };
-    if (HOLD.has(st.state)) Object.assign(row, { held_from: st.held_from, reason: st.reason, resume_to: st.resume_to });
+    if (HOLD.has(st.state)) {
+      Object.assign(row, { held_from: toStyle(CONFIG, st.held_from), reason: st.reason, resume_to: toStyle(CONFIG, st.resume_to) });
+    }
     if (st.state === "cancelled") row.reason = st.reason;
     if (st.state === "pending") {
       const waiting = [];
@@ -739,7 +877,8 @@ function status(target) {
       }
       if (!packages.get(id).valid) waiting.push("package chưa hợp lệ");
       for (const other of activeOthers(states, packages, id)) {
-        if (laneConflict(data, other.data)) waiting.push("`" + other.id + "` đang chạy (sequential)");
+        const lane = laneConflict(data, other.data);
+        if (lane) waiting.push("`" + other.id + "` đang chạy (" + lane + ")");
         else if (scopeOverlap(data, other.data).length) waiting.push("chồng scope với `" + other.id + "`");
       }
       if (data.human_gate) waiting.push("cần người duyệt: " + data.human_gate);
@@ -754,7 +893,8 @@ function status(target) {
     for (let b = a + 1; b < ready.length; b++) {
       const first = packages.get(ready[a]).data;
       const second = packages.get(ready[b]).data;
-      if (laneConflict(first, second)) conflicts.push({ packages: [ready[a], ready[b]], reason: "sequential" });
+      const lane = laneConflict(first, second);
+      if (lane) conflicts.push({ packages: [ready[a], ready[b]], reason: lane });
       else if (scopeOverlap(first, second).length) conflicts.push({ packages: [ready[a], ready[b]], reason: "scope" });
     }
   }
@@ -770,62 +910,257 @@ function status(target) {
 
 function record(target, source) {
   const root = repositoryRoot(target);
-  const dir = join(root, WORKFLOW_DIR);
-  if (!stat(dir)?.isDirectory()) throw new Error("NOT_SET_UP: chưa có " + WORKFLOW_DIR + "; chạy `setup --apply`");
-  const lockPath = join(dir, "ledger.lock");
+  CONFIG = readConfig(root);
+  const dir = join(root, CONFIG.workflow_dir);
+  if (!stat(dir)?.isDirectory()) throw new Error("NOT_SET_UP: chưa có " + CONFIG.workflow_dir + "; chạy `setup --apply`");
+  const lockPath = join(dir, "events.lock");
   let lock;
   try {
     lock = openSync(lockPath, "wx");
   } catch (error) {
-    if (error.code === "EEXIST") throw new Error("LEDGER_LOCKED: có writer khác đang ghi. Chỉ xóa " + WORKFLOW_DIR + "/ledger.lock khi chắc chắn không còn writer nào.");
+    if (error.code === "EEXIST") {
+      throw new Error("EVENTS_LOCKED: có writer khác đang ghi. Chỉ xóa " + CONFIG.workflow_dir + "/events.lock khi chắc chắn không còn writer nào.");
+    }
     throw error;
   }
   try {
-    const ev = JSON.parse(readFileSync(source === "-" ? 0 : resolve(source), "utf8").replace(/^﻿/, ""));
-    if (typeof ev === "object" && ev !== null && !Array.isArray(ev)) {
-      ev.event_id ??= randomUUID();
-      ev.at ??= new Date().toISOString();
+    const raw = JSON.parse(readFileSync(source === "-" ? 0 : resolve(source), "utf8").replace(/^﻿/, ""));
+    if (typeof raw === "object" && raw !== null && !Array.isArray(raw)) {
+      raw.event_id ??= randomUUID();
+      raw.at ??= new Date().toISOString();
     }
     const { report, packages, states, eventIds } = load(root);
-    const ledgerErrors = report.errors.filter((item) => item.code.startsWith("LEDGER"));
-    if (ledgerErrors.length) {
-      return { recorded: false, reason: "ledger hiện có lỗi; sửa trước khi ghi tiếp", errors: ledgerErrors };
-    }
-    const pkg = packages.get(ev?.package_id);
+    const eventErrors = report.errors.filter((item) => item.code.startsWith("EVENT"));
+    if (eventErrors.length) return { recorded: false, reason: "sổ event hiện có lỗi; sửa trước khi ghi tiếp", errors: eventErrors };
+    const pkg = packages.get(raw?.package_id);
     if (pkg && !pkg.valid) {
-      return { recorded: false, reason: "package `" + ev.package_id + "` chưa hợp lệ", errors: report.errors.filter((item) => item.file === pkg.file) };
+      return { recorded: false, reason: "package `" + raw.package_id + "` chưa hợp lệ", errors: report.errors.filter((item) => item.file === pkg.file) };
     }
-    const problems = eventProblems(ev, packages, states, eventIds);
-    if (problems.length) return { recorded: false, errors: problems };
-    appendFileSync(join(dir, "ledger.jsonl"), JSON.stringify(ev) + "\n", "utf8");
+    const { ev, problems: styleProblems } = normalizeEvent(raw);
+    const problems = [...styleProblems, ...eventProblems(ev, packages, states, eventIds)];
+    if (problems.length) return { recorded: false, errors: problems.map((message) => styleMessage(CONFIG, message)) };
+    appendFileSync(eventsPath(root), JSON.stringify(raw) + "\n", "utf8");
     applyEvent(ev, states.get(ev.package_id));
-    return { recorded: true, event: ev, state: states.get(ev.package_id) };
+    return { recorded: true, event: raw, state: shown(states.get(ev.package_id)) };
   } finally {
     closeSync(lock);
     unlinkSync(lockPath);
   }
 }
 
-const USAGE = "Usage: node workflow.mjs detect <target> | setup <target> [--apply] | validate <target>"
-  + " | status <target> | record <target> <event.json|->";
+// ---------------------------------------------------------------------------
+// Phiên cố định và phiếu giao việc.
+
+function sessionName(data, role) {
+  if (role === "orchestrator") return CONFIG.project + "/orchestrator";
+  if (role === "reviewer") return CONFIG.project + "/reviewer";
+  const index = CONFIG.lanes.indexOf(data.lane);
+  return CONFIG.project + "/builder-" + (index >= 0 ? index + 1 : CONFIG.sequential_slot ?? 1);
+}
+
+const ALWAYS_ASK = "(luôn có) đặt quy ước mới; đổi hợp đồng; ghi ngoài owns; số đo trái giả định thiết kế; câu cần xem hoặc nghe";
+
+function reviewFile(id, round) {
+  return CONFIG.workflow_dir + "/review/" + id + (round > 1 ? ".r" + round : "") + ".md";
+}
+
+function ticket(target, id, role, reportTo, revision) {
+  const { report, packages, states } = load(target);
+  if (!["builder", "reviewer"].includes(role)) throw new Error("ROLE_REQUIRED: `--role builder` hoặc `--role reviewer`");
+  if (typeof reportTo !== "string" || !reportTo.trim()) throw new Error("REPORT_TO_REQUIRED: cần `--report-to <session-id của Orchestrator>`");
+  const pkg = packages.get(id);
+  if (!pkg) throw new Error("UNKNOWN_PACKAGE: không có package `" + id + "`");
+  if (!pkg.valid) throw new Error("INVALID_PACKAGE: chạy `validate` và sửa " + pkg.file + " trước");
+  const eventErrors = report.errors.filter((item) => item.code.startsWith("EVENT"));
+  if (eventErrors.length) throw new Error("EVENTS_INVALID: sổ event đang lỗi; chạy `validate`");
+  const st = states.get(id);
+  const allowed = role === "builder" ? ["pending", "assigned", "returned"] : ["submitted", "in_review"];
+  if (!allowed.includes(st.state)) {
+    throw new Error("WRONG_STATE: phiếu " + role + " cần gói ở " + allowed.map((s) => toStyle(CONFIG, s)).join(" | ")
+      + ", hiện là " + toStyle(CONFIG, st.state));
+  }
+  const data = pkg.data;
+  const round = role === "reviewer" && st.state === "in_review" ? st.review_round : st.review_round + 1;
+  const ticketId = id + "-" + role + "-r" + round + "-v" + st.version;
+  const list = (values) => (arr(values).length ? arr(values).join(", ") : "-");
+  const lines = (values, render) => (arr(values).length ? arr(values).map(render) : ["-"]);
+  let roundContext = "-";
+  if (role === "builder" && round > 1) {
+    roundContext = "Sửa theo báo cáo Reviewer lượt " + (round - 1) + ": " + reviewFile(id, round - 1)
+      + ". Head đã duyệt: " + (st.reviewed_head ?? st.head_sha ?? "-") + ".";
+  }
+  if (role === "reviewer") {
+    roundContext = "Duyệt head " + st.head_sha + ". Ghi báo cáo vào " + reviewFile(id, round) + "."
+      + (round > 1 ? " Lượt trước: " + reviewFile(id, round - 1) + "." : "");
+  }
+  const identity = [
+    "ticket_id: " + ticketId,
+    "role: " + role,
+    "session: " + sessionName(data, role),
+    "package: " + id,
+    "package_revision: " + (revision ?? st.package_revision ?? "-"),
+    "round: " + round,
+    "branch: wp/" + id.toLowerCase(),
+    "lane: " + data.lane,
+    role === "reviewer" ? "head_sha: " + st.head_sha : "base: " + CONFIG.remote + "/" + CONFIG.base_branch,
+  ];
+  return [
+    "Bỏ qua ngữ cảnh của gói trước; chỉ dựa vào phiếu này và file gói.",
+    "",
+    "# " + role.toUpperCase() + " " + id + " r" + round,
+    "",
+    "## 1. identity", ...identity,
+    "",
+    "## 2. goal", data.goal,
+    "",
+    "## 3. scope",
+    "owns: " + list(data.owns),
+    "reads: " + list(data.reads),
+    "out_of_scope: " + list(data.out_of_scope),
+    "adr: " + (data.adr_path ?? "-"),
+    "",
+    "## 4. context",
+    ...lines(data.context, (item) => "- " + item.path + ": " + item.why),
+    ...arr(data.environment).map((item) => "- env: " + item),
+    "",
+    "## 5. round_context", roundContext,
+    "",
+    "## 6. done_when",
+    "verify:", ...lines(data.verify, (item) => "- [" + item.id + "] (cwd " + item.cwd + ", " + item.shell + ") " + item.run),
+    "done:", ...lines(data.done, (item) => "- " + (typeof item === "string" ? item : item.criterion + " | bằng chứng: " + item.evidence)),
+    "",
+    "## 7. ask_before",
+    ...arr(data.ask_before).map((item) => "- " + item), "- " + ALWAYS_ASK,
+    "",
+    "## 8. report",
+    "report_to: " + reportTo,
+    "ack: trả lời `ACK " + ticketId + "` cho report_to ngay khi nhận phiếu",
+    "format: dòng đầu `" + role.toUpperCase() + " " + id + " r" + round + ": <status>`, các khoá theo docs/agents.md mục Báo cáo",
+    "read_first: CLAUDE.md, docs/agents.md, " + pkg.file,
+    "",
+  ].join("\n");
+}
+
+// ---------------------------------------------------------------------------
+// Khóa dùng chung giữa các phiên: một ref Git trên remote. Tạo ref không `--force`
+// là thao tác nguyên tử, nên hai phiên không cùng giữ được một khóa.
+
+function gitRun(root, args, input) {
+  const result = spawnSync("git", ["-C", root, ...args], {
+    encoding: "utf8", input, windowsHide: true,
+    env: {
+      ...process.env, GIT_TERMINAL_PROMPT: "0",
+      GIT_AUTHOR_NAME: "agent-workflow", GIT_AUTHOR_EMAIL: "agent-workflow@localhost",
+      GIT_COMMITTER_NAME: "agent-workflow", GIT_COMMITTER_EMAIL: "agent-workflow@localhost",
+    },
+  });
+  if (result.error) throw result.error;
+  return { ok: result.status === 0, out: result.stdout.trim(), err: result.stderr.trim() };
+}
+
+function leaseRef(name) {
+  return "refs/heads/agent-lease/" + CONFIG.project + "/" + name;
+}
+
+function readLease(root, name) {
+  const ref = leaseRef(name);
+  const listed = gitRun(root, ["ls-remote", CONFIG.remote, ref]);
+  if (!listed.ok) throw new Error("REMOTE_ERROR: " + listed.err);
+  if (!listed.out) return { name, ref, held: false };
+  const sha = listed.out.split(/\s+/)[0];
+  const fetched = gitRun(root, ["fetch", "--quiet", CONFIG.remote, ref]);
+  if (!fetched.ok) throw new Error("REMOTE_ERROR: " + fetched.err);
+  const message = gitRun(root, ["log", "-1", "--format=%B", sha]).out;
+  const field = (key) => new RegExp("^" + key + ": (.*)$", "m").exec(message)?.[1] ?? null;
+  return { name, ref, held: true, sha, holder: field("holder"), at: field("at") };
+}
+
+function lease(target, action, name, holder) {
+  const root = repositoryRoot(target);
+  const report = { errors: [], warnings: [] };
+  CONFIG = readConfig(root, report);
+  if (report.errors.length) throw new Error("CONFIG_INVALID: " + report.errors.map((e) => e.message).join("; "));
+  if (!/^[a-z0-9][a-z0-9-]*$/.test(name ?? "")) throw new Error("LEASE_NAME: tên khóa viết thường, ví dụ `orchestrator`, `perf`");
+  if (action === "show") return readLease(root, name);
+  if (typeof holder !== "string" || !holder.trim()) throw new Error("HOLDER_REQUIRED: cần `--holder <session-id>`");
+  const current = readLease(root, name);
+  if (action === "acquire") {
+    if (current.held) return { ...current, acquired: current.holder === holder };
+    const tree = gitRun(root, ["mktree"], "").out;
+    const at = new Date().toISOString();
+    const commit = gitRun(root, ["commit-tree", tree, "-m", "agent-lease\n\nholder: " + holder + "\nname: " + name + "\nat: " + at]);
+    if (!commit.ok) throw new Error("GIT_ERROR: " + commit.err);
+    const pushed = gitRun(root, ["push", "--quiet", CONFIG.remote, commit.out + ":" + current.ref]);
+    if (pushed.ok) return { name, ref: current.ref, held: true, holder, at, acquired: true };
+    const after = readLease(root, name);
+    return { ...after, acquired: after.holder === holder };
+  }
+  if (action === "release") {
+    if (!current.held) return { ...current, released: true };
+    if (current.holder !== holder) {
+      return { ...current, released: false, reason: "khóa thuộc `" + current.holder + "`; chỉ người giữ hoặc chủ dự án được gỡ" };
+    }
+    const pushed = gitRun(root, ["push", "--quiet", "--force-with-lease=" + current.ref + ":" + current.sha, CONFIG.remote, ":" + current.ref]);
+    if (!pushed.ok) return { ...current, released: false, reason: pushed.err };
+    return { name, ref: current.ref, held: false, released: true };
+  }
+  throw new Error("LEASE_ACTION: dùng acquire | release | show");
+}
+
+// ---------------------------------------------------------------------------
+
+const USAGE = [
+  "Usage: node workflow.mjs <command> ...",
+  "  detect <target>",
+  "  setup <target> [--project <name>] [--apply]",
+  "  validate <target>",
+  "  status <target>",
+  "  record <target> <event.json|->",
+  "  ticket <target> <package-id> --role builder|reviewer --report-to <session-id> [--revision <rev>]",
+  "  lease <target> acquire|release|show <name> [--holder <session-id>]",
+].join("\n");
+
+function parseArgs(argv) {
+  const positional = [];
+  const flags = {};
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--apply") flags.apply = true;
+    else if (arg.startsWith("--")) {
+      if (i + 1 >= argv.length) throw new Error(USAGE);
+      flags[arg.slice(2)] = argv[++i];
+    } else positional.push(arg);
+  }
+  return { positional, flags };
+}
+
+const COMMANDS = {
+  detect: { args: 1, flags: [], run: ([target]) => detect(target) },
+  setup: { args: 1, flags: ["apply", "project"], run: ([target], f) => setup(target, f.apply === true, f.project) },
+  validate: { args: 1, flags: [], run: ([target]) => validate(target) },
+  status: { args: 1, flags: [], run: ([target]) => status(target) },
+  record: { args: 2, flags: [], run: ([target, source]) => record(target, source) },
+  ticket: {
+    args: 2, flags: ["role", "report-to", "revision"],
+    run: ([target, id], f) => ticket(target, id, f.role, f["report-to"], f.revision),
+  },
+  lease: { args: 3, flags: ["holder"], run: ([target, action, name], f) => lease(target, action, name, f.holder) },
+};
 
 try {
-  const [command, target, arg, ...extra] = process.argv.slice(2);
-  const ok = target && !extra.length && (
-    (["detect", "validate", "status"].includes(command) && arg === undefined)
-    || (command === "setup" && (arg === undefined || arg === "--apply"))
-    || (command === "record" && arg !== undefined));
-  if (!ok) throw new Error(USAGE);
-  const result = {
-    detect: () => detect(target),
-    setup: () => setup(target, arg === "--apply"),
-    validate: () => validate(target),
-    status: () => status(target),
-    record: () => record(target, arg),
-  }[command]();
-  process.stdout.write(JSON.stringify(result, null, 2) + "\n");
-  if (result.valid === false || result.recorded === false || (command === "status" && result.errors.length)) {
-    process.exitCode = 1;
+  const [command, ...rest] = process.argv.slice(2);
+  const spec = COMMANDS[command];
+  if (!spec) throw new Error(USAGE);
+  const { positional, flags } = parseArgs(rest);
+  if (positional.length !== spec.args || Object.keys(flags).some((key) => !spec.flags.includes(key))) throw new Error(USAGE);
+  const result = spec.run(positional, flags);
+  if (typeof result === "string") {
+    process.stdout.write(result);
+  } else {
+    process.stdout.write(JSON.stringify(result, null, 2) + "\n");
+    const failed = result.valid === false || result.recorded === false || result.acquired === false
+      || result.released === false || (command === "status" && result.errors.length);
+    if (failed) process.exitCode = 1;
   }
 } catch (error) {
   process.stderr.write(error.message + "\n");

@@ -2,7 +2,7 @@ schema_version: 1
 id: WP-K0-01  # Đặt tên tệp trùng id: WP-K0-01.yaml
 goal: ""
 milestone: K0
-lane: sequential  # sequential: không chạy cùng gói nào khác; parallel: chạy song song nếu owns không chồng
+lane: A  # Một làn trong `lanes` của agent-workflow.json (mỗi làn một Builder, một gói một lúc), hoặc `sequential` (chạy một mình)
 depends: []
 owns: []  # Tên tệp chính xác hoặc thư mục kết thúc bằng "/"
 reads: []

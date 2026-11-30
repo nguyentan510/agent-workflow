@@ -3,7 +3,7 @@ schema_version: 1
 id: WP-K1-02
 goal: "Thêm endpoint GET /health trả về trạng thái, version và uptime"
 milestone: K1
-lane: parallel
+lane: B
 depends: [WP-K1-01]
 owns:
   - src/routes/health.ts
@@ -40,6 +40,6 @@ done:
   - criterion: "GET /health trả 200 với status, version và uptime_s"
     evidence: "Exit code và log của verify unit"
   - criterion: "Không đổi tệp ngoài owns"
-    evidence: "git diff --name-status <merge-base>..<head>"
+    evidence: "Lệnh kiểm owns của dự án, hoặc git diff --name-status <merge-base>..<head>"
 human_gate: null
 max_returns: 2

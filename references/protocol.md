@@ -1,149 +1,261 @@
-# Agent protocol
+# Giao thức tác nhân (agent-workflow 2.0.0)
 
-Tên file, khóa, enum và thuật ngữ dùng tiếng Anh. Mô tả và diễn giải viết tiếng Việt.
+Giao thức cho dự án chạy bằng nhiều phiên Claude Code: một Orchestrator, các Builder theo làn và một Reviewer. Skill quy định **cấu trúc**: có những mục nào, theo thứ tự nào, điều kiện nào. Dự án ghi đè **cách viết** (ngôn ngữ, kiểu enum, tên tiêu đề, ngưỡng) theo mục 1.
 
-## Nguồn sự thật
+Tên file, khóa, enum và mã lỗi viết tiếng Anh. Mô tả viết tiếng Việt.
 
-| Dữ liệu | Nguồn |
+## 1. Nguồn sự thật và lớp ghi đè
+
+| Dữ liệu | Nguồn duy nhất |
 | --- | --- |
-| Quy trình liên vai | Tài liệu này và chỉ dẫn hiện hành của repo |
-| Cấu hình dự án đã xác nhận | Project profile của repo, có đường dẫn và bằng chứng từng lựa chọn |
-| Hợp đồng công việc | Package YAML tại Git commit đã xuất bản hoặc một revision bất biến của backend |
-| Trạng thái điều phối | Ledger do một Orchestrator ghi |
-| Dữ liệu Git và CI | Nhà cung cấp Git/CI, đối chiếu với SHA và run ID |
+| Cách làm | `docs/agents.md` của dự án, sinh từ tệp này lúc setup, ghi phiên bản skill ở dòng đầu |
+| Ghi đè dạng văn xuôi: ngôn ngữ, thuật ngữ, tên tiêu đề, model, ngưỡng | `CLAUDE.md` của dự án, theo mẫu `claude-md-overrides.md` |
+| Ghi đè máy đọc được: `project`, `workflow_dir`, `enum_style`, `lanes`, `models`, `state_write`, `session_reset` | `agent-workflow.json` ở root repo |
+| Việc được giao | File gói `<workflow_dir>/packages/<id>.yaml`, không đổi sau khi giao (mục 6) |
+| Trạng thái gói | Sổ event `<workflow_dir>/events.jsonl` (mục 13); bảng trong file trạng thái chỉ để hiển thị |
+| Dữ liệu Git và CI | Nhà cung cấp Git/CI, đối chiếu theo SHA đầy đủ và run ID |
 
-`STATE.md` và log là bản hiển thị từ ledger nếu dự án sử dụng. Gói mới có trạng thái hiệu lực `pending` khi chưa có event. Dùng PR cấu hình hoặc backend được dự án chấp thuận để xuất bản package. Khi thay phạm vi, tiêu chí hoặc lệnh kiểm, xuất bản revision mới, vô hiệu hóa bằng chứng cũ và giao lại.
+Dự án được ghi đè: ngôn ngữ của thuật ngữ, `enum_style` (`snake` hoặc `kebab`), tên tiêu đề của ghi chú bàn giao và báo cáo Reviewer, model và effort (chỉ model Claude), ngưỡng, cách ghi nhánh chính. Dự án **không** được ghi đè: số mục và thứ tự mục, hai điều kiện gộp (mục 10), quy tắc không nới ca thử hay ngưỡng để qua `verify`, quy tắc một Orchestrator (mục 3).
 
-## Nhận diện và setup
+Nâng phiên bản skill: so `docs/agents.md` với `references/protocol.md` mới, đưa thay đổi vào qua PR, cập nhật `skill_version` trong `agent-workflow.json`. `validate` cảnh báo khi hai phiên bản lệch.
 
-Xác định repository root bằng Git, lấy HEAD và branch của checkout. Xác định target từ yêu cầu người dùng và marker theo đường dẫn. Với monorepo, kiểm thành viên workspace từ manifest gốc và scripts của package đích. So các lockfile ở cùng phạm vi. Nếu mâu thuẫn hoặc thiếu target, ghi `needs_decision`. Remote HEAD lưu cục bộ và branch checkout là gợi ý cho base. Xác nhận base từ cấu hình đã duyệt hoặc metadata nhà cung cấp trước khi giao.
+## 2. Vai và phiên cố định
 
-Ghi từng lệnh kiểm ở dạng `{id, cwd, shell, run, source, status}` với repo-relative cwd. Ưu tiên cấu hình đã duyệt, chỉ dẫn theo đường dẫn, CI đúng scope, rồi script và lockfile. Gắn `confirmed` khi đã đối chiếu nguồn, `proposed` khi còn suy luận và `unavailable` khi thiếu lệnh hoặc runtime. Ghi các điều kiện như phần cứng đo, giới hạn mạng, toolchain và quyền. Khảo sát chỉ đọc. Setup xem trước, tạo riêng file thiếu và xử lý nội dung hiện có qua diff có chủ đích.
+Năm vị trí cố định. Vị trí giữ môi trường; phiên trong vị trí thay được (mục 4).
 
-`setup --apply` tạo các tệp sau nếu chưa có, không ghi đè tệp đã tồn tại:
+| Vị trí | Tên phiên | Số lượng | Giữ giữa các gói | Làm mới mỗi gói |
+| --- | --- | --- | --- | --- |
+| Orchestrator | `<project>/orchestrator` | 1 | Ngữ cảnh điều phối | Đọc lại file trạng thái, sổ event và GitHub khi mở phiên |
+| Builder | `<project>/builder-1`, `-2`, `-3` | 1 mỗi làn (`lanes[0..2]`) | Container, store gói, trình duyệt, thư mục đệm | Ngữ cảnh hội thoại; nhánh `wp/<id viết thường>` mới từ nhánh chính |
+| Reviewer | `<project>/reviewer` | 1 | Container và các bộ cài | Ngữ cảnh hội thoại; checkout sạch đúng head; chạy lại `verify` từ đầu |
 
-| Tệp | Nội dung |
-| --- | --- |
-| `docs/agents.md` | Bản ngắn cho dự án: vị trí dữ liệu, lệnh và quy tắc chính |
-| `.agent-workflow/project.json` | Base branch, capability và lệnh kiểm đã xác nhận |
-| `.agent-workflow/ledger.jsonl` | Ledger rỗng |
-| `.agent-workflow/.gitignore` | Bỏ qua `ledger.lock` |
-| `.agent-workflow/packages/_template.yaml`, `_example.yaml` | Mẫu gói và ví dụ đã điền |
-| `.agent-workflow/templates/handoff.yaml`, `review.yaml` | Mẫu artifact bàn giao và review |
+- Gói đang làm ghi trong bảng phiên (mục 3) và sổ event, không ghi trong tên phiên. Gói `sequential` chạy trên `builder-<sequential_slot>` (mặc định `builder-1`) khi không gói nào khác đang chạy.
+- **Giữ môi trường, không giữ suy nghĩ.** Reviewer cố định vẫn kiểm độc lập vì mỗi lượt checkout sạch tại đúng head và chạy lại `verify`. Lời dặn "bỏ qua ngữ cảnh cũ" trong phiếu không tách được ngữ cảnh, nên mục 4 đặt giới hạn tạo lại phiên.
+- Mọi vai dùng model Claude theo `models` của dự án. Không đưa model ngoài Claude vào vai nào; `validate` báo `CROSS_MODEL`.
+- Bù rủi ro Builder và Reviewer cùng model bỏ sót cùng loại lỗi:
+  - Reviewer chỉ đọc file gói, diff và ghi chú bàn giao đã commit; không đọc hội thoại hay tin nhắn của Builder.
+  - `done_check` phải có bằng chứng cho từng mục; mục không có bằng chứng ghi `not_verified`, không ghi `pass`.
 
-| Runtime | Chỉ dẫn dự án | Cấu hình agent |
+| Vai | Được ghi | Không được |
 | --- | --- | --- |
-| Codex CLI/IDE | `AGENTS.md`, xét `AGENTS.override.md` theo phạm vi | `.codex/agents/*.toml`, model và `model_reasoning_effort` theo cấu hình được hỗ trợ |
-| Claude Code | `CLAUDE.md` theo phạm vi | `.claude/agents/*.md`, model, effort, tools và worktree khi có |
-| ChatGPT Work hoặc runtime khác | Chỉ dẫn và công cụ thực sự hiện diện | Kiểm khả năng spawn, context mới, quyền, lưu checkpoint và thao tác Git riêng |
+| Orchestrator | File gói, sổ event, file trạng thái, nhật ký, điểm chờ người | Viết mã sản phẩm; gộp khi thiếu một trong hai điều kiện |
+| Builder | Đường dẫn trong `owns`, `adr_path` được cấp, ghi chú bàn giao | Ghi ngoài `owns`; nới ca thử hay ngưỡng; tự chọn số ADR |
+| Reviewer | Báo cáo `<workflow_dir>/review/<id>[.r<n>].md` đúng mẫu tên | Sửa mã; gộp; tạo file duyệt thứ hai cho cùng lượt |
 
-Chỉ dẫn gợi ý trong file runtime: “Tuân theo `docs/agents.md` khi điều phối work package. Áp dụng các chỉ dẫn gần thư mục thay đổi.” Kiểm sandbox, quyền PR, quyền review của danh tính, khả năng đọc checks/rulesets, merge, worktree và checkpoint. Khi thiếu khả năng bắt buộc, chuyển giao thủ công tại đúng bước. Ghi `blocked` nếu quy trình chưa đủ điều kiện tiếp tục.
+## 3. Một Orchestrator và bảng phiên
 
-## Vai và giao gói
+Chỉ một phiên giữ vai Orchestrator. Bảo đảm bằng **khóa trên remote**, không bằng bảng trong file markdown (hai phiên có thể cùng đọc thấy "trống" rồi cùng ghi):
 
-| Vai | Trách nhiệm | Được ghi |
-| --- | --- | --- |
-| Orchestrator | Tách mốc, cấp ADR, kiểm phụ thuộc và tranh chấp scope, giao việc, xác minh merge gate | Package, ledger, bản hiển thị trạng thái và human gate |
-| Builder | Làm gói, chạy verify, mở hoặc cập nhật PR theo quyền, bàn giao | `owns`, đường dẫn ADR đã cấp và artifact handoff |
-| Reviewer | Fresh context, đọc package/diff/handoff, chạy lại verify và kiểm từng tiêu chí | Artifact review và đầu ra tạm phục vụ kiểm tra trong checkout riêng |
-
-Kiểm `depends` không có chu trình, mọi dependency đã `merged`, human gate đã mở và hai gói đang chạy có scope không chồng lấn. `owns` và `out_of_scope` dùng đường dẫn tương đối phân biệt hoa thường như Git, tên tệp chính xác hoặc tiền tố thư mục kết thúc bằng `/`. `out_of_scope` có ưu tiên từ chối: mục nằm trong một thư mục `owns` là loại trừ một phần và hợp lệ; mục bao trọn một mục `owns` là lỗi. Scope của gói gồm `owns` và `adr_path`; hai gói chỉ chồng scope khi phần giao nhau không bị `out_of_scope` của gói nào loại trừ. Gói `lane: sequential` không chạy cùng bất kỳ gói đang chạy nào; gói `parallel` chạy song song với gói `parallel` khác nếu `owns` không chồng lấn. Thêm ADR vào phạm vi được dự án cấp. Bảo vệ cấu hình policy, package revision, workflow và ngưỡng kiểm bằng rulesets/quyền thích hợp. Checkout riêng giúp cô lập thao tác Git, còn quyền ghi cần sandbox, token và CI đủ mạnh.
-
-Giữ mã định danh Builder `<project>/builder/<package-id>`; dùng `wp/<id-lowercase>` theo quy ước dự án. Lưu runtime ID nếu có. Khi phiên mất, giao Builder mới theo cùng định danh logic và khôi phục checkpoint. Mỗi Reviewer mới có suffix `r<n>`, ngữ cảnh mới và checkout sạch detached tại đúng SHA. Lưu bằng chứng ngoài nhánh sản phẩm. Để tránh lặp quy tắc, phiếu giao việc chỉ gồm các tham chiếu sau.
-
-```yaml
-role: builder
-package_id: WP-K0-01
-package_revision: "<revision>"
-review_round: 1
-branch: wp/wp-k0-01
-base_sha: "<sha>"
-head_sha: null
-prior_review: null
+```
+node <skill>/scripts/workflow.mjs lease . acquire orchestrator --holder <session-id>
+node <skill>/scripts/workflow.mjs lease . show orchestrator
+node <skill>/scripts/workflow.mjs lease . release orchestrator --holder <session-id>
 ```
 
-## Trạng thái và khôi phục
+Khóa là ref `refs/heads/agent-lease/<project>/<name>`. Tạo ref không `--force` là thao tác nguyên tử: phiên thứ hai nhận `acquired: false` kèm người đang giữ. Chỉ người giữ được gỡ; khóa của phiên đã mất chỉ chủ dự án gỡ (`git push <remote> --delete <ref>`).
+
+Bảng phiên nằm trong file trạng thái của dự án (ví dụ `build/state.md`), Orchestrator cập nhật mỗi khi giao, nhận báo cáo hoặc đổi phiên:
+
+| Vai | ID phiên | Làn | Gói đang làm | Trạng thái |
+| --- | --- | --- | --- | --- |
+| Orchestrator | `<session-id>` | - | - | `active` |
+| Builder | `<session-id>` | A | `WP-K1-02` | `working` |
+
+Quy tắc:
+
+1. Trước khi làm bất cứ việc điều phối nào, phiên nhận vai Orchestrator lấy khóa `orchestrator`, rồi ghi mình vào bảng với trạng thái `active`. Không lấy được khóa thì dừng và báo chủ dự án.
+2. Chuyển Orchestrator: phiên cũ dừng giao việc, gỡ khóa, ghi `archived` vào bảng và được lưu trữ **trước** khi phiên mới lấy khóa. Phiên mới nhắn mọi phiên con trong bảng một tin `ORCH →` đổi `report_to` (mục 7).
+3. Trước khi tạo phiên con, liệt kê các phiên có tiền tố tên `<project>/`. Vị trí nào đã có phiên đang chạy thì dùng lại, không tạo thêm.
+4. Chỉ nhắn, dừng hay lưu trữ phiên có tiền tố tên `<project>/` và có trong bảng phiên. Claude Code chưa có tag phiên trong tài liệu, nên tiền tố tên là dấu nhận dạng.
+
+## 4. Vòng đời phiên
+
+**Mở đầu mỗi gói**, Builder và Reviewer làm đúng thứ tự (xóa trước, cài sau, để bước xóa không xóa mất bản cài):
+
+1. `git fetch <remote>`; Builder tạo nhánh `wp/<id viết thường>` từ `<remote>/<base_branch>`, Reviewer checkout detached tại `head_sha` của phiếu;
+2. `git clean -ffdx -e <thư mục đệm>` (store gói, trình duyệt, đệm dựng nằm ngoài repo hoặc được loại trừ);
+3. cài theo lockfile (ví dụ `pnpm install --frozen-lockfile`);
+4. ghi `setup_seconds` (từ lúc nhận phiếu tới khi cài xong) vào ghi chú bàn giao hoặc báo cáo.
+
+**Tạo lại phiên.** Theo tài liệu Claude Code, phiên cloud tự tóm tắt ngữ cảnh khi gần đầy; bản tóm tắt có thể mang thông tin của gói trước. Vì vậy vị trí được thay phiên mới khi gặp điều kiện nào đến trước:
+
+- phiên đã tự tóm tắt ngữ cảnh (`session_reset.on_auto_compaction`);
+- Builder đã làm `session_reset.builder_max_packages` gói (mặc định 3);
+- Reviewer đã duyệt `session_reset.reviewer_max_reviews` lượt (mặc định 5);
+- phiên hỏng, hoặc máy ảo bị thu hồi (mở lại thấy môi trường trống).
+
+Giá trị mặc định là điểm khởi đầu; chỉnh theo `setup_seconds` và chi phí mỗi gói ghi lại được. `/clear` làm mới ngữ cảnh trong cùng phiên cloud; khi chủ dự án chạy được `/clear` cho phiên con thì dùng nó thay cho tạo lại.
+
+**Môi trường dựng sẵn.** Dùng setup script của môi trường cloud để cài sẵn công cụ, store gói, trình duyệt và thư viện hệ thống. Script chạy ở phiên đầu, sau đó filesystem được chụp lại và phiên mới dùng lại bản chụp; nhờ vậy tạo lại phiên không phải cài lại từ đầu. Việc cài giữa phiên không sang được phiên khác.
+
+**Phiên con chạy sai** (trùng vai, sai gói, không nghe lệnh):
+
+1. Orchestrator gửi `ORCH → <id>: dừng` kèm lý do, rồi ghi phiên đó là `stopping` trong bảng;
+2. phiên con dừng thì Orchestrator ghi `archived` và lưu trữ nó;
+3. không dừng được, hoặc công cụ dừng bị bộ kiểm quyền chặn: mở điểm chờ người để chủ dự án dừng tay. Orchestrator **không** sửa quy tắc quyền của chính nó để vượt qua.
+
+**Lưu trữ** phiên cố định chỉ khi đóng mốc, khi tạo lại theo các điều kiện trên, hoặc khi phiên hỏng. Không lưu trữ Reviewer sau mỗi lần gộp, không lưu trữ Builder vì làn tạm hết gói.
+
+## 5. Vòng đời gói
+
+Enum viết theo `enum_style` của dự án; bảng dưới dùng `snake`.
+
+```
+pending → assigned → submitted → in_review → (returned → submitted)* → passed | awaiting_ci | ready_to_queue → queued → merged
+              ↘ blocked | needs_decision ↗                     * → cancelled
+```
 
 | Chuyển trạng thái | Điều kiện |
 | --- | --- |
-| `pending → assigned` | Package revision đã xuất bản. Worktree, base và quyền đã đối chiếu. |
-| `assigned / returned → submitted` | Builder bàn giao PR và head SHA, kết quả chạy thật và phạm vi thay đổi. |
-| `submitted → in_review` | Orchestrator đọc lại PR head, mở phiên Reviewer mới. |
-| `in_review → returned` | Lỗi cụ thể thuộc phạm vi Builder. Tăng `return_count` khi gửi yêu cầu sửa. Nếu đã dùng hết `max_returns`, chuyển `needs_decision`. |
-| `in_review → awaiting_ci` | Reviewer pass ở đúng revision và head. Checks đang chờ. |
-| `in_review / awaiting_ci → passed` | Direct merge đã đủ review, required checks, approvals và điều kiện nhánh. |
-| `in_review / awaiting_ci → ready_to_queue → queued` | Review và các điều kiện đầu vào của queue đã đạt. Provider xác nhận nhận gói và tự kiểm ứng viên tích hợp. |
-| `awaiting_ci / queued → returned` | CI hoặc queue báo lỗi cần Builder sửa. Tăng `ci_return_count`, không tính vào `return_count`. |
-| `in_review / awaiting_ci / passed / ready_to_queue / queued → submitted` | PR head đổi trước merge. Verdict cũ mất hiệu lực. |
-| `passed / queued → merged` | Nhà cung cấp xác nhận PR đã gộp, ghi merge SHA. |
-| `* → blocked / needs_decision` | Mất capability, bằng chứng không truy xuất được, hoặc chạm `ask_before`/human gate. Ghi lý do và `resume_to`. Gói vẫn giữ scope. |
-| `blocked / needs_decision → resume_to` | `resume_to` chỉ được là trạng thái ngay trước khi dừng, một bước hợp lệ tiếp theo của trạng thái đó, hoặc `assigned` để giao lại. Mọi điều kiện của bước đó vẫn được kiểm như khi không dừng. |
-| `* → cancelled` | Bỏ gói, ghi lý do. Trạng thái cuối, giải phóng scope. Gói phụ thuộc vào gói đã hủy phải sửa `depends`. |
+| `pending → assigned` | File gói đã lên nhánh chính; `depends` đã `merged`; human gate đã mở; không trùng làn, không chồng scope với gói đang chạy. Cần `base_sha`. |
+| `assigned / returned → submitted` | Builder bàn giao PR, `head_sha`, ghi chú bàn giao và mã thoát thật. |
+| `submitted → in_review` | Orchestrator đọc lại head của PR, gửi phiếu cho Reviewer. `review_round` tăng 1. |
+| `in_review → returned` | Lỗi thuộc phạm vi Builder. Tăng `return_count`; hết `max_returns` thì chuyển `needs_decision`. |
+| `in_review → awaiting_ci / passed / ready_to_queue` | Reviewer `pass` tại đúng head đã review. `passed` khi CI đã xanh trên đúng head. |
+| `awaiting_ci / queued → returned` | CI hoặc hàng đợi báo lỗi cần Builder sửa. Tăng `ci_return_count`. |
+| `* → submitted` (trước `merged`) | Head đổi. Verdict cũ mất hiệu lực. |
+| `passed / queued → merged` | Nhà cung cấp xác nhận đã gộp, có `merge_sha`. |
+| `* → blocked / needs_decision` | Ghi `reason` và `resume_to`. Gói vẫn giữ scope. |
+| `blocked / needs_decision → resume_to` | `resume_to` chỉ là trạng thái ngay trước khi dừng, bước hợp lệ kế tiếp của nó, hoặc `assigned` để giao lại. Mọi điều kiện của bước đó vẫn được kiểm. |
+| `* → cancelled` | Bỏ gói, ghi `reason`. Trạng thái cuối, giải phóng scope. |
 
-`package_revision` chỉ đổi khi giao lại (`→ assigned`). Muốn đổi hợp đồng giữa chừng, ghi `needs_decision` với `resume_to: assigned` rồi giao lại với revision mới; khi đó `return_count` và `ci_return_count` đếm lại từ 0. Giao lại cùng revision thì giữ nguyên bộ đếm, nên `max_returns` không thể vượt bằng cách tạm dừng. Mọi SHA trong ledger là SHA đầy đủ (40 hoặc 64 ký tự hex thường).
+`package_revision` chỉ đổi khi giao lại (`→ assigned`); khi đó bộ đếm trả lại đếm từ 0. Giao lại cùng revision giữ nguyên bộ đếm. Mọi SHA là SHA đầy đủ.
 
-Khi PR head thay đổi trước merge, vô hiệu verdict cũ và quay lại `submitted` sau khi kiểm head mới. Tăng số lượt review khi tạo phiên Reviewer mới. Đồng bộ base, CI pending và lỗi runner có bộ đếm riêng với `return_count`. Phân nguyên nhân CI đỏ trong giới hạn truy cập. Lỗi cần sửa quay về Builder. Lỗi runner có thể retry tối đa một lần rồi ghi blocker rõ ràng.
+## 6. File gói
 
-Ghi event với `event_id`, `expected_revision`, `package_id`, `package_revision`, `review_round`, `operation_id`, `from`, `to`, SHA và bằng chứng liên quan. Trước tác vụ tạo PR, enqueue hoặc merge, ghi intent và khóa logic trên gói. Khi timeout hoặc resume, truy vấn nhà cung cấp để tìm tác vụ đã thực hiện trước khi thử lại. So version khi ghi để từ chối report cũ hoặc trùng. Ghi bằng chứng merge rồi mới giải phóng worktree và phạm vi. Chỉ có một writer trong bản thủ công. Một runner nhiều phiên cần lưu trạng thái bền vững và khóa hoặc giao dịch thực sự.
+Mẫu `package.template.yaml`, ví dụ `package.example.yaml`. Orchestrator điền đủ, chạy `validate`, rồi đưa file gói lên nhánh chính **trước** khi giao. Sau khi giao, file gói không đổi; muốn đổi phạm vi, tiêu chí hay lệnh kiểm thì ghi `needs_decision`, xuất bản revision mới và giao lại. Trạng thái không nằm trong file gói.
 
-## Ledger
+- `owns`, `out_of_scope`, `reads`: đường dẫn tương đối, tên tệp hoặc thư mục kết thúc bằng `/`. `out_of_scope` nằm trong một thư mục `owns` là loại trừ một phần, hợp lệ; bao trọn một mục `owns` là lỗi.
+- Scope của gói gồm `owns` và `adr_path`. Hai gói chỉ chồng scope khi phần giao nhau không bị `out_of_scope` của gói nào loại trừ.
+- `lane`: một làn trong `lanes`, hoặc `sequential`. Mỗi làn một gói chạy một lúc; gói `sequential` chạy một mình.
+- `verify`: mỗi mục `{id, cwd, shell, run, source, status}`; `status` là `confirmed`, `proposed` hoặc `unavailable`.
+- `done`: mỗi mục có `criterion` và `evidence`; luôn có "không file nào ngoài owns bị đổi".
 
-Ledger là `.agent-workflow/ledger.jsonl`, mỗi dòng một event JSON, chỉ nối thêm. Trạng thái của gói là kết quả phát lại các event theo thứ tự. Không sửa tay dòng cũ; sai thì ghi event mới.
+## 7. Phiếu giao việc
 
-| Trường | Bắt buộc | Ý nghĩa |
-| --- | --- | --- |
-| `event_id` | Có (`record` tự sinh) | Định danh duy nhất |
-| `at` | Không (`record` tự điền) | Thời điểm ISO 8601 |
-| `package_id`, `package_revision` | Có | Gói và revision đang áp dụng |
-| `expected_revision` | Có | Số event đã có của gói trước event này; lệch nghĩa là report cũ hoặc trùng |
-| `review_round` | Có | Tăng 1 khi chuyển `in_review`, giữ nguyên ở các event khác |
-| `operation_id` | Có | Khóa idempotent cho tác vụ với nhà cung cấp (tạo PR, enqueue, merge) |
-| `from`, `to` | Có | Trạng thái trước và sau |
-| `actor` | Không | Định danh logic của vai ghi event |
-| `base_sha` | Khi `to = assigned` | Commit gốc giao cho Builder |
-| `head_sha` | Khi `submitted`, `in_review`, `awaiting_ci`, `passed`, `ready_to_queue`, `queued` | Head đang xét; từ `awaiting_ci` trở đi phải trùng head đã review |
-| `merge_sha` | Khi `merged` | SHA nhà cung cấp trả về |
-| `human_gate_approved_by` | Khi giao gói có `human_gate` | Người đã duyệt |
-| `reason` | Khi `blocked`, `needs_decision`, `cancelled` | Lý do |
-| `resume_to` | Khi `blocked` hoặc `needs_decision` | Trạng thái sẽ quay lại |
-| `evidence` | Khi `awaiting_ci`, `passed`, `ready_to_queue`, `merged` | Danh sách đường dẫn artifact, URL PR, run ID |
+Sinh bằng lệnh, không viết tay:
 
-Ví dụ:
-
-```json
-{"package_id":"WP-K1-02","package_revision":"3f2a91c","expected_revision":0,"review_round":0,"operation_id":"assign-WP-K1-02-1","from":"pending","to":"assigned","actor":"proj/orchestrator","base_sha":"9b1e4d07c3a85f2e6d104b7a9c3e5f8a2b6d0c41"}
+```
+node <skill>/scripts/workflow.mjs ticket . <id> --role builder|reviewer --report-to <session-id của Orchestrator>
 ```
 
-Lệnh của `scripts/workflow.mjs`, chạy với target là thư mục bất kỳ trong repo:
+Phiếu mở bằng đúng câu: "Bỏ qua ngữ cảnh của gói trước; chỉ dựa vào phiếu này và file gói." Sau đó là **tám mục, đúng thứ tự, mục rỗng ghi `-`**: `1. identity`, `2. goal`, `3. scope`, `4. context`, `5. round_context`, `6. done_when`, `7. ask_before`, `8. report`.
 
-| Lệnh | Tác dụng |
-| --- | --- |
-| `validate <target>` | Kiểm mọi package (trường bắt buộc, đường dẫn, `owns` chồng `out_of_scope`, DAG) và phát lại ledger. Exit 1 nếu có lỗi. |
-| `status <target>` | Trạng thái, số lượt review/trả về của từng gói, lý do chờ của gói `pending`. `ready_to_assign` là các gói giao được nếu xét riêng; `ready_conflicts` chỉ ra các cặp trong đó loại trừ nhau; `assignable_together` là một nhóm giao cùng lúc được. |
-| `record <target> <event.json \| ->` | Khóa ledger, kiểm event theo trạng thái hiện tại rồi nối thêm. Từ chối nếu ledger đang lỗi hoặc package không hợp lệ. |
+- Mục 1 có `ticket_id` (`<id>-<role>-r<n>-v<version>`), `session`, `package_revision`, `round`, `branch`, `lane`, và `base` (Builder) hoặc `head_sha` (Reviewer).
+- Mục 8 có khóa bắt buộc `report_to: <session-id của Orchestrator>`. Không dựa vào phiên cha.
+- Phiên con trả lời `ACK <ticket_id>` cho `report_to` ngay khi nhận. Không có ACK trong thời hạn dự án đặt thì Orchestrator gửi lại **cùng** phiếu; cùng `ticket_id` nghĩa là cùng việc, phiên con không làm lần hai.
+- Mỗi lần mở phiên, Orchestrator đối chiếu sổ event với PR, branch và CI trên GitHub, không chỉ trông vào tin nhắn: tin nhắn có thể đến phiên đang nghỉ hoặc phiên đã chuyển giao.
 
-Package viết bằng tập con YAML: mapping, list dạng khối hoặc `[a, b]`, chuỗi, số nguyên, `true`/`false`/`null` và comment. Không dùng anchor, block scalar `|`/`>` hay flow map. Đặt SHA và revision trong ngoặc kép để không bị đọc thành số.
+Orchestrator gửi phiên con:
 
-## Verify, review và merge
+```
+ORCH → <id> [r<n>]: <yêu cầu một câu>
+reason: <nguyên nhân đã kiểm>
+do: <các bước>
+constraints: <không rebase, không force-push, không nới ca thử...>
+```
 
-Ghi `package_revision`, `base_sha`, `head_sha`, kết quả từng lệnh với exit code thực, artifact và các mục chưa kiểm. Handoff gồm thay đổi, measurements, quyết định và giới hạn. Review ghi verdict `pass` hoặc `returned`, từng tiêu chí, scope, findings và bằng chứng. Reviewer có thể pass phần code/verify khi CI pending. Orchestrator chờ required checks và approvals riêng.
+## 8. Báo cáo về Orchestrator
 
-Chạy kiểm scope ghi nhận cả xóa/thêm khi rename, staged, unstaged và untracked ở Builder. Dùng diff commit range từ merge-base tại review; để ý symlink, submodule, đổi kiểu tệp và generated files. Giữ dependency lockfile nếu verify cần; thay đổi lockfile chỉ nằm trong scope được cấp. Đo hiệu năng trên máy quy định và dùng lease/khóa nếu cần phép đo tuần tự.
+Dòng đầu cố định: `<ROLE> <id> r<n>: <status>`. Builder: `submitted` | `blocked` | `needs_decision`. Reviewer: `pass` | `returned`.
+
+Các dòng sau đủ mọi khóa, đúng thứ tự, không có nội dung ghi `-`:
+
+```
+ticket: <ticket_id>
+pr: <link | ->
+commit: <sha đầy đủ>
+verify: <id>=<mã thoát>; ...
+ci: <green | red | pending | unchecked>@<sha CI đã chạy>
+blocking: <mỗi lỗi một dòng | ->
+decisions: <câu hỏi đóng cho Orchestrator | ->
+unchecked: <điều chưa kiểm | ->
+detail: <đường dẫn ghi chú bàn giao hoặc báo cáo Reviewer>
+```
+
+- Mã thoát là số thật đã chạy. `ci` luôn kèm SHA mà CI đã chạy, vì head có thể đổi sau khi duyệt.
+- Reviewer chỉ ghi `pass` khi đã đọc CI trên cùng commit; CI chưa xong thì ghi `pending`.
+- Tin nhắn chỉ trỏ tới chi tiết; nội dung dài nằm trong file đã commit, để báo cáo không mất khi tin nhắn đi lạc.
+
+## 9. Ghi chú bàn giao và báo cáo Reviewer
+
+- Ghi chú bàn giao `<workflow_dir>/handoff/<id>.md`: năm mục theo `handoff.template.md` (`done`, `decisions`, `uncertain`, `measurements`, `how_to_verify`). `measurements` luôn có `setup_seconds`.
+- Báo cáo Reviewer `<workflow_dir>/review/<id>.md` (lượt 1) hoặc `<id>.r<n>.md` (lượt n ≥ 2): tám mục theo `review.template.md` (`verdict`, `verify_rerun`, `ci`, `done_check`, `scope_check`, `blocking`, `non_blocking`, `unchecked`).
+- File thêm vào nhánh gói phải đúng mẫu tên. Gặp file lạ, Orchestrator chạy lệnh kiểm owns của dự án trước khi quyết giữ hay gỡ.
+
+## 10. Gộp và CI
+
+Chỉ gộp khi **cả hai**: Reviewer `pass` và CI xanh trên **đúng head đang gộp**. Nếu nhánh chính đã đổi phần mã sau lần CI xanh, merge nhánh chính vào nhánh gói, chờ CI chạy lại, rồi mới gộp. Commit chỉ chạm các file trạng thái (mục 11) không tính là đổi phần mã.
+
+- Không rebase, không force-push, không sửa lịch sử nhánh người khác.
+- CI đỏ: tìm nguyên nhân gốc; lỗi runner chạy lại tối đa một lần; không tắt hay bỏ qua ca thử.
+- Không nới ca thử hay ngưỡng để qua `verify`.
 
 | Bằng chứng | Điều kiện |
 | --- | --- |
-| Review | `(pr, package_revision, reviewed_head)` trùng công việc đang xét |
-| CI | Danh sách required checks theo repo, tên/app và run ID hợp lệ. Ghi `ci_subject.kind` và `ci_subject.sha` của PR head, test merge commit hoặc merge group |
-| Quyền | Quyền merge và required approvals/Code Owner được nhà cung cấp thỏa mãn |
-| Direct merge | Branch protection có strict checks và thao tác có điều kiện `expected_head = reviewed_head` |
-| Merge queue | Giữ cơ chế kiểm ứng viên tích hợp của provider; với GitHub Actions, required workflow phải chạy cho `merge_group` |
+| Review | `(pr, package_revision, reviewed_head)` trùng việc đang xét |
+| CI | Đủ required checks, run ID hợp lệ, SHA CI chạy trùng head đang gộp (hoặc merge group của hàng đợi) |
+| Quyền | Quyền gộp và approvals được nhà cung cấp thỏa mãn |
 
-Probe head và rule hiện hành ngay trước thao tác. Dừng ở handoff nếu thiếu bằng chứng required checks hoặc thiếu điều kiện chống race. Khi provider xác nhận đã gộp, cập nhật ledger idempotent. Với squash hoặc rebase theo chính sách gộp của repo, merge SHA có thể khác head SHA. Tránh force-push; đồng bộ nhánh theo quy trình đã duyệt và vô hiệu review khi head thay đổi.
+Nhánh chính không có branch protection thì hai điều kiện gộp chỉ dựa vào kỷ luật của Orchestrator; ghi điều này vào file trạng thái để chủ dự án biết.
 
-## Đối soát với tài liệu chính thức
+## 11. Ghi trạng thái lên nhánh chính
 
-- [Agent Skills specification](https://agentskills.io/specification)
-- [Codex subagents](https://learn.chatgpt.com/docs/agent-configuration/subagents) và [AGENTS.md](https://learn.chatgpt.com/docs/agent-configuration/agents-md)
-- [Claude Code subagents](https://code.claude.com/docs/en/sub-agents) và [project memory](https://code.claude.com/docs/en/memory)
-- [Git worktree](https://git-scm.com/docs/git-worktree), [Git diff](https://git-scm.com/docs/git-diff)
-- [GitHub required checks](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks), [merge queue](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue), [merge API](https://docs.github.com/en/rest/pulls/pulls#merge-a-pull-request)
+Dự án chọn trong `CLAUDE.md` và `state_write` của `agent-workflow.json`:
+
+| Cách | Khi dùng | Điều kiện |
+| --- | --- | --- |
+| `direct`: Orchestrator đẩy thẳng | Nhanh, không chờ CI | Chỉ các file trong `state_paths` (file trạng thái, nhật ký, sổ event, điểm chờ người). CI bỏ qua lần đẩy chỉ chạm các file này (ví dụ `paths-ignore`). Nhánh chính phải cho phép đẩy thẳng. |
+| `pr`: qua pull request | Nhánh chính bắt buộc PR, hoặc dự án muốn duyệt mọi thay đổi | Chậm thêm một vòng CI cho mỗi lần ghi |
+
+File gói luôn đi qua PR vì nó là hợp đồng của việc được giao. Lệnh kiểm owns đọc `owns` từ nhánh chính, nên file gói phải lên nhánh chính trước khi giao và không đổi khi nhánh gói đang mở.
+
+## 12. Đo hiệu năng
+
+- Mọi phép đo hiệu năng và bản dựng nghiệm thu chạy dưới khóa `perf`, lần lượt. Quy tắc áp cho **cả Builder và Reviewer**.
+- Mỗi phiên cloud chạy trên máy ảo riêng, nên khóa phải dùng chung giữa các phiên: `lease . acquire perf --holder <session-id>`, đo, rồi `release`.
+- Mỗi lần đo ghi `lscpu` và `free`. Số đo nghiệm thu chỉ so được khi cùng loại máy.
+
+## 13. Sổ event
+
+`<workflow_dir>/events.jsonl`, mỗi dòng một event JSON, chỉ nối thêm. Không sửa tay dòng cũ; sai thì ghi event mới. Sổ này khác với sổ chi phí của dự án (nếu có).
+
+| Trường | Bắt buộc | Ý nghĩa |
+| --- | --- | --- |
+| `event_id`, `at` | `record` tự điền | Định danh, thời điểm |
+| `package_id`, `package_revision` | Có | Gói và revision đang áp dụng |
+| `expected_revision` | Có | Số event đã có của gói; lệch nghĩa là report cũ hoặc trùng |
+| `review_round` | Có | Tăng 1 khi chuyển `in_review` |
+| `operation_id` | Có | Khóa cho tác vụ với nhà cung cấp (tạo PR, gộp) |
+| `from`, `to` | Có | Trạng thái trước và sau, viết theo `enum_style` |
+| `actor`, `ticket_id` | Không | Phiên ghi event, phiếu liên quan |
+| `base_sha` | Khi `assigned` | Commit gốc |
+| `head_sha` | Khi `submitted`, `in_review` và từ `awaiting_ci` tới `queued` | Từ `awaiting_ci` phải trùng head đã review |
+| `merge_sha` | Khi `merged` | SHA nhà cung cấp trả về |
+| `human_gate_approved_by` | Khi giao gói có `human_gate` | Người duyệt |
+| `reason` | Khi `blocked`, `needs_decision`, `cancelled` | Lý do |
+| `resume_to` | Khi `blocked`, `needs_decision` | Trạng thái quay lại |
+| `evidence` | Khi `awaiting_ci`, `passed`, `ready_to_queue`, `merged` | Đường dẫn, URL PR, run ID |
+
+| Lệnh | Tác dụng |
+| --- | --- |
+| `validate <target>` | Kiểm cấu hình, model, file gói, DAG, scope và phát lại sổ event. Exit 1 nếu có lỗi. |
+| `status <target>` | Trạng thái từng gói, phiên phụ trách, lý do chờ; `ready_to_assign`, `ready_conflicts`, `assignable_together`. |
+| `record <target> <event.json \| ->` | Khóa sổ, kiểm event theo trạng thái hiện tại rồi nối thêm. |
+| `ticket <target> <id> --role … --report-to …` | Sinh phiếu giao việc tám mục. |
+| `lease <target> acquire\|release\|show <name> --holder …` | Khóa dùng chung giữa các phiên (mục 3, 12). |
+
+File gói viết bằng tập con YAML: mapping, list dạng khối hoặc `[a, b]`, chuỗi, số nguyên, `true`/`false`/`null`, comment. Không dùng anchor, block scalar `|`/`>` hay flow map.
+
+## 14. Dừng và hỏi chủ dự án
+
+Cần tài khoản hoặc giấy phép; cần xem hoặc nghe; cần đổi ngưỡng hoặc phạm vi; thao tác không hoàn tác được; số đo trái với giả định thiết kế; không lấy được khóa `orchestrator`; không dừng được phiên con. Ghi vào file điểm chờ người của dự án, không tự trả lời.
+
+## 15. Tài liệu đối chiếu
+
+- [Claude Code on the web](https://code.claude.com/docs/en/claude-code-on-the-web) (`/clear`, auto-compaction, máy ảo tạm dừng và thu hồi)
+- [Cloud environments](https://code.claude.com/docs/en/cloud-environments) (setup script, bản chụp môi trường)
+- [Permissions](https://code.claude.com/docs/en/permissions), [permission modes](https://code.claude.com/docs/en/permission-modes)
+- [Cross-session messaging](https://code.claude.com/docs/en/cross-session-messaging), [sub-agents](https://code.claude.com/docs/en/sub-agents)
+- [Git push](https://git-scm.com/docs/git-push), [Git clean](https://git-scm.com/docs/git-clean)
+- [GitHub required checks](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks), [merge queue](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue)
