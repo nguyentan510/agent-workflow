@@ -12,7 +12,8 @@ GitHub là nguồn sự thật duy nhất. Gói việc là một file YAML trên
 | `references/protocol.md` | Giao thức; `init` chép thành `docs/agents.md` của dự án |
 | `assets/package.example.yaml` | Ví dụ file gói |
 | `assets/claude-md.md` | Mẫu mục `CLAUDE.md`, gồm bảng Ủy quyền |
-| `assets/agent-workflow.yml` | Workflow cổng gộp: job `scope` và `review-gate` |
+| `assets/agent-workflow.yml` | Workflow cổng gộp: job `scope` và `review-gate`, chạy cả trong merge queue |
+| `assets/pull_request_template.md` | Mẫu mô tả PR của Builder |
 | `assets/claude-settings.json` | Danh sách lệnh được phép cho `.claude/settings.json` |
 | `scripts/workflow.mjs` | CLI Node.js không dependency |
 | `tests/` | Bộ test `node:test` |

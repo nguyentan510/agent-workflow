@@ -51,12 +51,21 @@ Suy ra từ GitHub bằng `status`, không ghi tay:
 ## 4. Luồng
 
 1. **Giao.** Orchestrator chạy `status`, chọn gói `ready`, tạo phiên Builder: branch `wp/<id>`, tag `aw:<project>`, `role:builder`, `wp:<id>`, prompt theo mục 5.
-2. **Làm.** Builder tạo branch `wp/<id>` từ nhánh chính, sửa trong `owns`, chạy mọi lệnh `verify`, mở PR **nháp**, rồi chuyển ready khi xong. Mô tả PR có: việc đã làm, quyết định, điều chưa chắc, mã thoát của từng lệnh `verify`. Builder không subscribe sự kiện PR; Orchestrator nhận sự kiện đó.
+2. **Làm.** Builder tạo branch `wp/<id>` từ nhánh chính, sửa trong `owns`, chạy mọi lệnh `verify`, mở PR **nháp**, rồi chuyển ready khi xong. Mô tả PR theo `.github/pull_request_template.md`: gói, việc đã làm, quyết định, điều chưa chắc, mã thoát của từng lệnh `verify`. Builder không subscribe sự kiện PR; Orchestrator nhận sự kiện đó.
 3. **Duyệt.** Khi PR ready và CI `scope` xanh, Orchestrator tạo phiên Reviewer mới. Reviewer checkout đúng head của PR, chạy lại `verify`, đối chiếu từng mục `done`, viết một bình luận theo mục 5, rồi gắn đúng một label.
 4. **Sửa.** `changes-requested`: Orchestrator nhắn Builder (hoặc tạo Builder mới) sửa theo bình luận, gỡ label, rồi lặp lại bước 3. Trả về quá 2 lần thì hỏi chủ dự án.
 5. **Gộp.** `review-pass`: Orchestrator bật auto-merge nếu mục Ủy quyền cho phép; nếu không, báo chủ dự án. GitHub chỉ gộp khi mọi required check xanh trên head cuối.
 
 Đẩy commit mới lên PR làm workflow tự gỡ `review-pass`; phải duyệt lại.
+
+### Chạy song song
+
+- Builder và Reviewer chạy song song, mỗi gói hoặc mỗi PR một phiên. Orchestrator chỉ có một và xử lý tin đến lần lượt.
+- Chỉ giao cùng lúc các gói trong `assignable_together` của `status`: không chồng `owns`, `depends` đã merged.
+- Mặc định tối đa 3 Builder chạy cùng lúc; chủ dự án đổi con số này trong `CLAUDE.md`.
+- File nhiều gói cùng cần sửa (manifest, lockfile, file đăng ký route) không nằm trong `owns` của nhiều gói: tách thành gói riêng chạy trước, hoặc đưa vào `ask_before`.
+- Mỗi lần có gói merged, Orchestrator chạy lại `status` để giao gói vừa `ready`.
+- Không bật "Require branches to be up to date" của branch protection: merge nhánh chính vào PR là một lần đẩy commit, làm mất `review-pass`. Muốn kiểm lại trên nhánh chính mới nhất thì dùng merge queue (mục 6).
 
 ## 5. Mẫu prompt và bình luận
 
@@ -77,6 +86,22 @@ Bình luận theo mẫu review, rồi gắn đúng một label: review-pass ho�
 Báo kết quả về phiên <orchestrator-session-id>.
 ```
 
+Tin nhắn về Orchestrator: tối đa ba dòng, dòng đầu cố định. Chi tiết nằm trên PR, không nằm trong tin nhắn; tin nhắn đến muộn hay lạc thì Orchestrator vẫn đối chiếu được bằng `status`.
+
+```
+<BUILDER | REVIEWER> <id> <status> pr=#<n | -> head=<sha đầy đủ | ->
+verify: <lệnh>=<mã thoát>; ... | -
+need: <một câu hỏi đóng cho Orchestrator | ->
+```
+
+`status` của Builder: `opened`, `ready`, `blocked`, `question`. Của Reviewer: `pass`, `changes-requested`. Ví dụ:
+
+```
+BUILDER WP-002 ready pr=#14 head=3f9c2e1a7b0d4c5e8f9a1b2c3d4e5f6a7b8c9d0e
+verify: npm test=0; npm run lint=0
+need: -
+```
+
 Bình luận của Reviewer:
 
 ```
@@ -93,9 +118,11 @@ Mục `done` không có bằng chứng ghi `not_verified`, không ghi `pass`.
 Workflow `.github/workflows/agent-workflow.yml` do `init` sinh có hai job:
 
 - `scope`: với PR từ `wp/<id>`, chạy `check-scope`; mọi file đổi phải nằm trong `owns` của file gói **trên nhánh chính**.
-- `review-gate`: xanh chỉ khi PR có label `review-pass`; mỗi lần đẩy commit mới thì gỡ label và đỏ.
+- `review-gate`: xanh chỉ khi PR có label `review-pass` và bình luận review cuối là `review: pass @ <head sha>`; mỗi lần đẩy commit mới thì gỡ label và đỏ.
 
-Chủ dự án bật branch protection cho nhánh chính: bắt buộc PR, required checks gồm CI của dự án, `scope` và `review-gate`; bật auto-merge cho repo; thêm CODEOWNERS cho `.github/`, `.claude/`, `CLAUDE.md`, `work/` để các file này luôn cần người duyệt.
+Hai job chạy cả trong merge queue (sự kiện `merge_group`): chúng tìm PR từ tên branch của hàng đợi rồi kiểm head của PR đó. PR không từ `wp/` thì hai job xanh ngay.
+
+Chủ dự án bật branch protection cho nhánh chính: bắt buộc PR, required checks gồm CI của dự án, `scope` và `review-gate`; bật auto-merge cho repo; không bật "Require branches to be up to date" (dùng merge queue nếu cần); thêm CODEOWNERS cho `.github/`, `.claude/`, `CLAUDE.md`, `work/` để các file này luôn cần người duyệt.
 
 Thiếu branch protection thì cổng gộp chỉ dựa vào kỷ luật của Orchestrator; ghi rõ điều này trong `CLAUDE.md`.
 

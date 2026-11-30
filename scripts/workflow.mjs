@@ -412,6 +412,7 @@ function init(target, apply) {
     [WORK_DIR + "/_example.yaml", () => asset("package.example.yaml")],
     [".github/agent-workflow.mjs", () => readFileSync(new URL(import.meta.url), "utf8")],
     [".github/workflows/agent-workflow.yml", () => asset("agent-workflow.yml")],
+    [".github/pull_request_template.md", () => asset("pull_request_template.md")],
     [".claude/settings.json", () => asset("claude-settings.json")],
   ];
   const result = files.map(([path, contents]) => {
@@ -426,7 +427,8 @@ function init(target, apply) {
     return { path, action: apply ? "created" : "create" };
   });
   const next = [
-    "Bật branch protection cho nhánh chính: required checks gồm CI dự án, `scope`, `review-gate`; bật auto-merge; thêm CODEOWNERS cho .github/, .claude/, CLAUDE.md, work/.",
+    "Bật branch protection cho nhánh chính: required checks gồm CI dự án, `scope`, `review-gate`; bật auto-merge; thêm CODEOWNERS cho .github/, .claude/, CLAUDE.md, work/ và bật \"Require review from Code Owners\".",
+    "Không bật \"Require branches to be up to date\": merge nhánh chính vào PR làm mất `review-pass`. Cần kiểm trên nhánh chính mới nhất thì dùng merge queue; workflow đã chạy với `merge_group`.",
     "Điền mục Ủy quyền trong CLAUDE.md; nếu CLAUDE.md đã có, chép mục đó từ assets/claude-md.md của skill.",
   ];
   return { version: VERSION, mode: apply ? "applied" : "preview", files: result, next };

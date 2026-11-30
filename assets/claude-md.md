@@ -5,6 +5,7 @@ Mọi phiên làm theo `docs/agents.md`. Gói việc nằm ở `work/<id>.yaml`.
 
 - Dự án: `<project>` (tag phiên `aw:<project>`).
 - Model: Orchestrator `<model Claude>`, Builder `<model Claude>`, Reviewer `<model Claude>`.
+- Chạy song song: tối đa `3` Builder cùng lúc.
 - Branch protection trên nhánh chính: <đã bật với required checks `scope`, `review-gate` và CI dự án | chưa bật: cổng gộp chỉ dựa vào kỷ luật>.
 
 ### Ủy quyền

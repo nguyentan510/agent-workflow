@@ -9,7 +9,7 @@ Giao thức đầy đủ: [references/protocol.md](references/protocol.md); `ini
 
 1. **Setup:** chạy `node <skill>/scripts/workflow.mjs init <repo>` để xem trước, rồi thêm `--apply`. Lệnh sinh `docs/agents.md`, `CLAUDE.md` (nếu chưa có), `work/_example.yaml`, `.github/agent-workflow.mjs`, workflow cổng gộp và `.claude/settings.json`; không ghi đè file đã có. Đưa các file này lên nhánh chính qua PR. Nhắc chủ dự án điền mục Ủy quyền trong `CLAUDE.md` và bật branch protection (protocol mục 6). Từ đây mọi lệnh là `node .github/agent-workflow.mjs <lệnh> .`.
 2. **Viết gói:** tạo `work/<id>.yaml` theo `work/_example.yaml`, chạy `validate` đến khi hết lỗi, đưa lên nhánh chính qua PR trước khi giao.
-3. **Giao:** chạy `status`, chọn gói trong `assignable_together`. Tạo một phiên Builder mới cho mỗi gói (tag `aw:<project>`, `role:builder`, `wp:<id>`), prompt theo protocol mục 5. Theo dõi sự kiện PR của gói.
+3. **Giao:** chạy `status`, chọn gói trong `assignable_together`. Tạo một phiên Builder mới cho mỗi gói (tag `aw:<project>`, `role:builder`, `wp:<id>`), prompt theo protocol mục 5. Không vượt số Builder chạy cùng lúc ghi trong `CLAUDE.md`. Theo dõi sự kiện PR của gói; tin nhắn từ phiên con theo định dạng ba dòng ở protocol mục 5, đối chiếu lại bằng `status`.
 4. **Duyệt:** khi PR ready và CI `scope` xanh, tạo một phiên Reviewer mới với số PR và head SHA.
 5. **Gộp:** khi có `review-pass`, bật auto-merge nếu mục Ủy quyền cho phép; nếu không thì báo chủ dự án. Không gộp khi required checks chưa xanh.
 6. **Dừng và hỏi** theo protocol mục 8. Không tự mở rộng quyền, không sửa mục Ủy quyền hay quy tắc quyền.
