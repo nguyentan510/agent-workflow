@@ -1,0 +1,17 @@
+schema_version: 1
+id: WP-K0-01
+goal: ""
+milestone: K0
+lane: sequential
+depends: []
+owns: []  # Tên tệp chính xác hoặc thư mục kết thúc bằng "/"
+reads: []
+out_of_scope: []
+adr_path: null
+context: []  # Mỗi mục có path và why
+environment: []
+ask_before: []
+verify: []  # Mỗi mục có id, cwd, shell, run và source
+done: []  # Tiêu chí đo được và bằng chứng cần ghi
+human_gate: null
+max_returns: 2
