@@ -16,6 +16,7 @@ GitHub là nguồn sự thật duy nhất. Gói việc là một file YAML trên
 | `assets/pull_request_template.md` | Mẫu mô tả PR của Builder |
 | `assets/claude-settings.json` | Danh sách lệnh được phép cho `.claude/settings.json` |
 | `scripts/workflow.mjs` | CLI Node.js không dependency |
+| `examples/simulate.mjs` | Mô phỏng trọn vòng cục bộ: Git và CLI thật, GitHub giả lập |
 | `tests/` | Bộ test `node:test` |
 
 ## Lệnh
@@ -28,6 +29,14 @@ node scripts/workflow.mjs status <repo> [--repo owner/repo] [--pulls <file.json>
 ```
 
 Sau `init`, dự án có bản sao CLI ở `.github/agent-workflow.mjs`, nên các phiên không cần thư mục skill. `status` đọc PR qua `gh api`. Cần Node.js 18 trở lên và Git.
+
+## Mô phỏng
+
+```bash
+node examples/simulate.mjs
+```
+
+Chạy một vòng đủ 14 bước: Orchestrator giao 2 gói song song, CI `scope` chặn file ngoài `owns`, Reviewer duyệt, commit sau khi duyệt làm mất `review-pass`, gộp xong thì gói phụ thuộc chuyển `ready`. Git, `init`, `validate`, `check-scope`, `status` là thật; PR, label, bình luận và job `review-gate` được giả lập (cùng logic với `assets/agent-workflow.yml`). Không cần mạng. `tests/simulate.test.mjs` chạy mô phỏng này và kiểm từng kết quả.
 
 ## Test
 
