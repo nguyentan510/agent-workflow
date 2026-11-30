@@ -310,9 +310,10 @@ function parseYaml(text) {
 const WORKFLOW_DIR = ".agent-workflow";
 const STATES = [
   "pending", "assigned", "submitted", "in_review", "returned", "awaiting_ci", "passed",
-  "ready_to_queue", "queued", "merged", "blocked", "needs_decision",
+  "ready_to_queue", "queued", "merged", "cancelled", "blocked", "needs_decision",
 ];
 const HOLD = new Set(["blocked", "needs_decision"]);
+const TERMINAL = new Set(["merged", "cancelled"]);
 const TRANSITIONS = {
   pending: ["assigned"],
   assigned: ["submitted"],
@@ -324,14 +325,18 @@ const TRANSITIONS = {
   ready_to_queue: ["queued", "submitted"],
   queued: ["merged", "returned", "submitted"],
   merged: [],
+  cancelled: [],
 };
+// Các trạng thái mà verdict pass phải gắn với đúng head đã review.
+const BOUND_TO_REVIEW = new Set(["awaiting_ci", "passed", "ready_to_queue", "queued"]);
 const NEEDS_EVIDENCE = new Set(["awaiting_ci", "passed", "ready_to_queue", "merged"]);
 const VERIFY_STATUS = ["confirmed", "proposed", "unavailable"];
 const PACKAGE_KEYS = [
   "schema_version", "id", "goal", "milestone", "lane", "depends", "owns", "reads", "out_of_scope",
   "adr_path", "context", "environment", "ask_before", "verify", "done", "human_gate", "max_returns",
 ];
-const SHA = /^[0-9a-f]{7,64}$/;
+// SHA đầy đủ (SHA-1 hoặc SHA-256), chữ thường, để so sánh trực tiếp không nhầm.
+const SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 
 function repositoryRoot(target) {
   const dir = resolve(target);
@@ -354,13 +359,35 @@ function pathProblem(value, { allowRoot = false } = {}) {
 
 const arr = (value) => (Array.isArray(value) ? value : []);
 
-function overlaps(a, b) {
-  return a === b || (a.endsWith("/") && b.startsWith(a)) || (b.endsWith("/") && a.startsWith(b));
+// `outer` bao trọn `inner`: trùng nhau, hoặc `outer` là thư mục chứa `inner`.
+function covers(outer, inner) {
+  return outer === inner || (outer.endsWith("/") && inner.startsWith(outer));
 }
 
+function overlaps(a, b) {
+  return covers(a, b) || covers(b, a);
+}
+
+// Phạm vi Builder được ghi: `owns` cộng `adr_path` đã cấp.
+function writable(data) {
+  return [...arr(data.owns), data.adr_path].filter((path) => typeof path === "string" && path !== "");
+}
+
+function excluded(data, path) {
+  return arr(data.out_of_scope).some((blocked) => typeof blocked === "string" && covers(blocked, path));
+}
+
+// Hai gói chỉ xung đột khi phần giao nhau không bị `out_of_scope` của một trong hai loại trừ.
 function scopeOverlap(first, second) {
   const pairs = [];
-  for (const a of arr(first.owns)) for (const b of arr(second.owns)) if (overlaps(a, b)) pairs.push([a, b]);
+  for (const a of writable(first)) {
+    for (const b of writable(second)) {
+      if (!overlaps(a, b)) continue;
+      const shared = covers(a, b) ? b : a;
+      if (excluded(first, shared) || excluded(second, shared)) continue;
+      pairs.push([a, b]);
+    }
+  }
   return pairs;
 }
 
@@ -393,16 +420,16 @@ function checkPackage(data, file, report) {
       if (problem) error("INVALID_PATH", "`" + key + "`: `" + value + "` " + problem);
     }
   }
+  // `out_of_scope` nằm trong `owns` là loại trừ một phần, hợp lệ. Chỉ lỗi khi nó bao trọn một mục `owns`.
   for (const own of owns) {
-    for (const blocked of outOfScope) {
-      if (typeof own === "string" && typeof blocked === "string" && overlaps(own, blocked)) {
-        error("SCOPE_CONFLICT", "`owns` `" + own + "` chồng với `out_of_scope` `" + blocked + "`; `out_of_scope` được ưu tiên");
-      }
-    }
+    const blocked = outOfScope.find((item) => typeof own === "string" && typeof item === "string" && covers(item, own));
+    if (blocked) error("SCOPE_CONFLICT", "`owns` `" + own + "` bị `out_of_scope` `" + blocked + "` loại trừ hoàn toàn");
   }
   if (data.adr_path !== null && data.adr_path !== undefined) {
     const problem = pathProblem(data.adr_path);
     if (problem) error("INVALID_PATH", "`adr_path` " + problem);
+    else if (data.adr_path.endsWith("/")) error("INVALID_PATH", "`adr_path` phải là một tệp");
+    else if (excluded(data, data.adr_path)) error("SCOPE_CONFLICT", "`adr_path` nằm trong `out_of_scope`");
   }
   for (const item of list("context")) {
     if (typeof item?.path !== "string" || typeof item?.why !== "string") error("INVALID_FIELD", "mỗi mục `context` cần `path` và `why`");
@@ -489,13 +516,27 @@ function freshState() {
   return {
     state: "pending", version: 0, holds_scope: false, return_count: 0, ci_return_count: 0, review_round: 0,
     package_revision: null, base_sha: null, head_sha: null, reviewed_head: null, merge_sha: null,
-    resume_to: null, reason: null, last_event_at: null,
+    held_from: null, resume_to: null, reason: null, last_event_at: null,
   };
 }
 
+// Trạng thái thực của gói: khi đang tạm dừng thì là trạng thái ngay trước lúc dừng.
+function baseState(st) {
+  return HOLD.has(st.state) ? st.held_from : st.state;
+}
+
+// Khi tạm dừng chỉ được hẹn quay lại đúng chỗ cũ, một bước hợp lệ tiếp theo, hoặc giao lại.
+function resumeTargets(base) {
+  return [...new Set([base, ...TRANSITIONS[base], "assigned"])].filter((state) => state !== "cancelled");
+}
+
 function activeOthers(states, packages, id) {
-  return [...states].filter(([other, st]) => other !== id && st.holds_scope && st.state !== "merged")
+  return [...states].filter(([other, st]) => other !== id && st.holds_scope && !TERMINAL.has(st.state))
     .map(([other]) => ({ id: other, data: packages.get(other)?.data ?? {} }));
+}
+
+function laneConflict(first, second) {
+  return first.lane === "sequential" || second.lane === "sequential";
 }
 
 function eventProblems(ev, packages, states, eventIds) {
@@ -515,23 +556,28 @@ function eventProblems(ev, packages, states, eventIds) {
     return ["`expected_revision` = " + ev.expected_revision + " nhưng ledger đang ở " + st.version + " (report cũ hoặc trùng)"];
   }
   if (ev.from !== st.state) return ["`from` = `" + ev.from + "` nhưng trạng thái hiện tại là `" + st.state + "`"];
+  if (TERMINAL.has(st.state)) return ["package đã `" + st.state + "`, không ghi thêm event"];
   if (!STATES.includes(ev.to)) return ["`to` = `" + ev.to + "` không phải trạng thái hợp lệ"];
   for (const key of ["base_sha", "head_sha", "merge_sha"]) {
-    need(ev[key] === undefined || ev[key] === null || SHA.test(ev[key]), "`" + key + "` không phải SHA");
+    need(ev[key] === undefined || ev[key] === null || SHA.test(ev[key]), "`" + key + "` phải là SHA đầy đủ 40 hoặc 64 ký tự hex thường");
   }
-  if (HOLD.has(ev.to)) {
-    need(st.state !== "merged", "package đã merged");
-    need(typeof ev.reason === "string" && ev.reason.trim(), "chuyển sang `" + ev.to + "` cần `reason`");
-    need(STATES.includes(ev.resume_to) && !HOLD.has(ev.resume_to) && ev.resume_to !== "merged",
-      "cần `resume_to` là trạng thái sẽ quay lại");
+  const base = baseState(st);
+  const hasReason = typeof ev.reason === "string" && ev.reason.trim();
+  if (ev.to === "cancelled") {
+    need(hasReason, "hủy gói cần `reason`");
+  } else if (HOLD.has(ev.to)) {
+    need(hasReason, "chuyển sang `" + ev.to + "` cần `reason`");
+    const targets = resumeTargets(base);
+    need(targets.includes(ev.resume_to), "`resume_to` phải là một trong: " + targets.join(", "));
   } else if (HOLD.has(st.state)) {
     need(ev.to === st.resume_to, "đang `" + st.state + "`, chỉ được quay lại `" + st.resume_to + "`");
   } else {
     need(TRANSITIONS[st.state].includes(ev.to), "không được chuyển `" + st.state + "` → `" + ev.to + "`");
   }
+  // Revision chỉ được đổi khi giao lại; tạm dừng không mở đường vòng để đổi hợp đồng.
   const changingRevision = st.package_revision && ev.package_revision !== st.package_revision;
-  need(!changingRevision || HOLD.has(ev.to) || ev.to === "assigned",
-    "`package_revision` đổi từ `" + st.package_revision + "`; ghi `needs_decision` rồi giao lại (`assigned`)");
+  need(!changingRevision || ev.to === "assigned",
+    "`package_revision` đang là `" + st.package_revision + "`; muốn đổi thì ghi `needs_decision` với `resume_to: assigned` rồi giao lại");
   const expectedRound = ev.to === "in_review" ? st.review_round + 1 : st.review_round;
   need(ev.review_round === expectedRound, "`review_round` phải là " + expectedRound);
   const data = pkg.data;
@@ -543,21 +589,23 @@ function eventProblems(ev, packages, states, eventIds) {
     if (data.human_gate) need(typeof ev.human_gate_approved_by === "string" && ev.human_gate_approved_by.trim(),
       "package có `human_gate`; cần `human_gate_approved_by`");
     for (const other of activeOthers(states, packages, ev.package_id)) {
-      need(data.lane !== "sequential" && other.data.lane !== "sequential",
-        "`" + other.id + "` đang chạy; gói `sequential` không chạy song song");
+      need(!laneConflict(data, other.data), "`" + other.id + "` đang chạy; gói `sequential` không chạy song song");
       for (const [a, b] of scopeOverlap(data, other.data)) {
-        problems.push("`owns` `" + a + "` chồng với `" + b + "` của `" + other.id + "` đang chạy");
+        problems.push("scope `" + a + "` chồng với `" + b + "` của `" + other.id + "` đang chạy");
       }
     }
   }
   if (ev.to === "submitted") need(typeof ev.head_sha === "string", "bàn giao cần `head_sha`");
-  if (ev.to === "in_review") need(ev.head_sha === st.head_sha, "review phải ở đúng head `" + st.head_sha + "`");
-  if (st.state === "in_review" && ev.to === "returned") {
-    need(st.return_count < data.max_returns,
-      "đã dùng hết " + data.max_returns + " lượt trả về; chuyển `needs_decision`");
+  if (ev.to === "in_review") {
+    need(st.head_sha !== null && ev.head_sha === st.head_sha, "review phải ở đúng head đã bàn giao `" + st.head_sha + "`");
   }
-  if (st.state === "in_review" && ["awaiting_ci", "passed", "ready_to_queue"].includes(ev.to)) {
-    need(ev.head_sha === st.head_sha, "verdict pass phải gắn với head đã review `" + st.head_sha + "`");
+  if (base === "in_review" && ev.to === "returned") {
+    need(st.return_count < data.max_returns,
+      "đã dùng hết " + data.max_returns + " lượt trả về; cần quyết định của người và revision mới");
+  }
+  if (BOUND_TO_REVIEW.has(ev.to)) {
+    need(st.reviewed_head !== null && ev.head_sha === st.reviewed_head,
+      "`" + ev.to + "` phải gắn với head đã review `" + st.reviewed_head + "`");
   }
   if (NEEDS_EVIDENCE.has(ev.to)) need(Array.isArray(ev.evidence) && ev.evidence.length, "`" + ev.to + "` cần `evidence`");
   if (ev.to === "merged") need(typeof ev.merge_sha === "string", "chỉ ghi `merged` khi có `merge_sha` từ nhà cung cấp");
@@ -565,24 +613,38 @@ function eventProblems(ev, packages, states, eventIds) {
 }
 
 function applyEvent(ev, st) {
-  const from = st.state;
+  const base = baseState(st);
+  const wasHeld = HOLD.has(st.state);
+  const newRevision = st.package_revision !== null && ev.package_revision !== st.package_revision;
   st.version++;
   st.state = ev.to;
   st.last_event_at = ev.at ?? st.last_event_at;
   st.package_revision = ev.package_revision;
   st.review_round = ev.review_round;
   if (HOLD.has(ev.to)) {
+    if (!wasHeld) st.held_from = base;
     st.resume_to = ev.resume_to;
     st.reason = ev.reason;
     return;
   }
+  st.held_from = null;
   st.resume_to = null;
   st.reason = null;
+  if (ev.to === "cancelled") {
+    st.reason = ev.reason;
+    st.holds_scope = false;
+    return;
+  }
   if (ev.to === "assigned") {
     st.holds_scope = true;
     st.base_sha = ev.base_sha;
     st.head_sha = null;
     st.reviewed_head = null;
+    // Hợp đồng mới thì đếm lại lượt trả về; giao lại cùng revision thì giữ nguyên.
+    if (newRevision) {
+      st.return_count = 0;
+      st.ci_return_count = 0;
+    }
   }
   if (ev.to === "submitted") {
     st.head_sha = ev.head_sha;
@@ -590,7 +652,7 @@ function applyEvent(ev, st) {
   }
   if (ev.to === "in_review") st.reviewed_head = st.head_sha;
   if (ev.to === "returned") {
-    if (from === "in_review") st.return_count++;
+    if (base === "in_review") st.return_count++;
     else st.ci_return_count++;
   }
   if (ev.to === "merged") {
@@ -666,13 +728,18 @@ function status(target) {
       ci_returns: st.ci_return_count, package_revision: st.package_revision, head_sha: st.head_sha,
       merge_sha: st.merge_sha, last_event_at: st.last_event_at,
     };
-    if (HOLD.has(st.state)) Object.assign(row, { reason: st.reason, resume_to: st.resume_to });
+    if (HOLD.has(st.state)) Object.assign(row, { held_from: st.held_from, reason: st.reason, resume_to: st.resume_to });
+    if (st.state === "cancelled") row.reason = st.reason;
     if (st.state === "pending") {
       const waiting = [];
-      for (const dep of arr(data.depends)) if (states.get(dep)?.state !== "merged") waiting.push("chờ `" + dep + "` merged");
+      for (const dep of arr(data.depends)) {
+        const depState = states.get(dep)?.state;
+        if (depState === "cancelled") waiting.push("dependency `" + dep + "` đã cancelled; cần sửa `depends`");
+        else if (depState !== "merged") waiting.push("chờ `" + dep + "` merged");
+      }
       if (!packages.get(id).valid) waiting.push("package chưa hợp lệ");
       for (const other of activeOthers(states, packages, id)) {
-        if (data.lane === "sequential" || other.data.lane === "sequential") waiting.push("`" + other.id + "` đang chạy (sequential)");
+        if (laneConflict(data, other.data)) waiting.push("`" + other.id + "` đang chạy (sequential)");
         else if (scopeOverlap(data, other.data).length) waiting.push("chồng scope với `" + other.id + "`");
       }
       if (data.human_gate) waiting.push("cần người duyệt: " + data.human_gate);
@@ -681,7 +748,24 @@ function status(target) {
     }
     rows.push(row);
   }
-  return { repository_root: root, packages: rows, ready_to_assign: ready, ...report };
+  // Các gói sẵn sàng có thể loại trừ nhau; chỉ ra cặp xung đột và một nhóm giao cùng lúc được.
+  const conflicts = [];
+  for (let a = 0; a < ready.length; a++) {
+    for (let b = a + 1; b < ready.length; b++) {
+      const first = packages.get(ready[a]).data;
+      const second = packages.get(ready[b]).data;
+      if (laneConflict(first, second)) conflicts.push({ packages: [ready[a], ready[b]], reason: "sequential" });
+      else if (scopeOverlap(first, second).length) conflicts.push({ packages: [ready[a], ready[b]], reason: "scope" });
+    }
+  }
+  const batch = [];
+  for (const id of ready) {
+    if (!conflicts.some(({ packages: pair }) => pair.includes(id) && pair.some((other) => batch.includes(other)))) batch.push(id);
+  }
+  return {
+    repository_root: root, packages: rows, ready_to_assign: ready, ready_conflicts: conflicts,
+    assignable_together: batch, ...report,
+  };
 }
 
 function record(target, source) {

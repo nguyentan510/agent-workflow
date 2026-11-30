@@ -22,3 +22,9 @@ node scripts/workflow.mjs record <target> event.json # ghi một event vào ledg
 ```
 
 Cần Node.js 18 trở lên và Git.
+
+## Test
+
+```bash
+node --test tests/workflow.test.mjs
+```

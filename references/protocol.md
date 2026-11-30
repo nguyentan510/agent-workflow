@@ -47,7 +47,7 @@ Chỉ dẫn gợi ý trong file runtime: “Tuân theo `docs/agents.md` khi đi�
 | Builder | Làm gói, chạy verify, mở hoặc cập nhật PR theo quyền, bàn giao | `owns`, đường dẫn ADR đã cấp và artifact handoff |
 | Reviewer | Fresh context, đọc package/diff/handoff, chạy lại verify và kiểm từng tiêu chí | Artifact review và đầu ra tạm phục vụ kiểm tra trong checkout riêng |
 
-Kiểm `depends` không có chu trình, mọi dependency đã `merged`, human gate đã mở và hai gói đang chạy có scope không chồng lấn. `owns` và `out_of_scope` dùng đường dẫn tương đối phân biệt hoa thường như Git, tên tệp chính xác hoặc tiền tố thư mục kết thúc bằng `/`. `out_of_scope` có ưu tiên từ chối. Gói `lane: sequential` không chạy cùng bất kỳ gói đang chạy nào; gói `parallel` chạy song song với gói `parallel` khác nếu `owns` không chồng lấn. Thêm ADR vào phạm vi được dự án cấp. Bảo vệ cấu hình policy, package revision, workflow và ngưỡng kiểm bằng rulesets/quyền thích hợp. Checkout riêng giúp cô lập thao tác Git, còn quyền ghi cần sandbox, token và CI đủ mạnh.
+Kiểm `depends` không có chu trình, mọi dependency đã `merged`, human gate đã mở và hai gói đang chạy có scope không chồng lấn. `owns` và `out_of_scope` dùng đường dẫn tương đối phân biệt hoa thường như Git, tên tệp chính xác hoặc tiền tố thư mục kết thúc bằng `/`. `out_of_scope` có ưu tiên từ chối: mục nằm trong một thư mục `owns` là loại trừ một phần và hợp lệ; mục bao trọn một mục `owns` là lỗi. Scope của gói gồm `owns` và `adr_path`; hai gói chỉ chồng scope khi phần giao nhau không bị `out_of_scope` của gói nào loại trừ. Gói `lane: sequential` không chạy cùng bất kỳ gói đang chạy nào; gói `parallel` chạy song song với gói `parallel` khác nếu `owns` không chồng lấn. Thêm ADR vào phạm vi được dự án cấp. Bảo vệ cấu hình policy, package revision, workflow và ngưỡng kiểm bằng rulesets/quyền thích hợp. Checkout riêng giúp cô lập thao tác Git, còn quyền ghi cần sandbox, token và CI đủ mạnh.
 
 Giữ mã định danh Builder `<project>/builder/<package-id>`; dùng `wp/<id-lowercase>` theo quy ước dự án. Lưu runtime ID nếu có. Khi phiên mất, giao Builder mới theo cùng định danh logic và khôi phục checkpoint. Mỗi Reviewer mới có suffix `r<n>`, ngữ cảnh mới và checkout sạch detached tại đúng SHA. Lưu bằng chứng ngoài nhánh sản phẩm. Để tránh lặp quy tắc, phiếu giao việc chỉ gồm các tham chiếu sau.
 
@@ -76,7 +76,11 @@ prior_review: null
 | `awaiting_ci / queued → returned` | CI hoặc queue báo lỗi cần Builder sửa. Tăng `ci_return_count`, không tính vào `return_count`. |
 | `in_review / awaiting_ci / passed / ready_to_queue / queued → submitted` | PR head đổi trước merge. Verdict cũ mất hiệu lực. |
 | `passed / queued → merged` | Nhà cung cấp xác nhận PR đã gộp, ghi merge SHA. |
-| `* → blocked / needs_decision` | Mất capability, bằng chứng không truy xuất được, hoặc chạm `ask_before`/human gate. Ghi lý do và `resume_to`. |
+| `* → blocked / needs_decision` | Mất capability, bằng chứng không truy xuất được, hoặc chạm `ask_before`/human gate. Ghi lý do và `resume_to`. Gói vẫn giữ scope. |
+| `blocked / needs_decision → resume_to` | `resume_to` chỉ được là trạng thái ngay trước khi dừng, một bước hợp lệ tiếp theo của trạng thái đó, hoặc `assigned` để giao lại. Mọi điều kiện của bước đó vẫn được kiểm như khi không dừng. |
+| `* → cancelled` | Bỏ gói, ghi lý do. Trạng thái cuối, giải phóng scope. Gói phụ thuộc vào gói đã hủy phải sửa `depends`. |
+
+`package_revision` chỉ đổi khi giao lại (`→ assigned`). Muốn đổi hợp đồng giữa chừng, ghi `needs_decision` với `resume_to: assigned` rồi giao lại với revision mới; khi đó `return_count` và `ci_return_count` đếm lại từ 0. Giao lại cùng revision thì giữ nguyên bộ đếm, nên `max_returns` không thể vượt bằng cách tạm dừng. Mọi SHA trong ledger là SHA đầy đủ (40 hoặc 64 ký tự hex thường).
 
 Khi PR head thay đổi trước merge, vô hiệu verdict cũ và quay lại `submitted` sau khi kiểm head mới. Tăng số lượt review khi tạo phiên Reviewer mới. Đồng bộ base, CI pending và lỗi runner có bộ đếm riêng với `return_count`. Phân nguyên nhân CI đỏ trong giới hạn truy cập. Lỗi cần sửa quay về Builder. Lỗi runner có thể retry tối đa một lần rồi ghi blocker rõ ràng.
 
@@ -97,16 +101,17 @@ Ledger là `.agent-workflow/ledger.jsonl`, mỗi dòng một event JSON, chỉ n
 | `from`, `to` | Có | Trạng thái trước và sau |
 | `actor` | Không | Định danh logic của vai ghi event |
 | `base_sha` | Khi `to = assigned` | Commit gốc giao cho Builder |
-| `head_sha` | Khi `submitted`, `in_review`, verdict pass | Head đang xét |
+| `head_sha` | Khi `submitted`, `in_review`, `awaiting_ci`, `passed`, `ready_to_queue`, `queued` | Head đang xét; từ `awaiting_ci` trở đi phải trùng head đã review |
 | `merge_sha` | Khi `merged` | SHA nhà cung cấp trả về |
 | `human_gate_approved_by` | Khi giao gói có `human_gate` | Người đã duyệt |
-| `reason`, `resume_to` | Khi `blocked` hoặc `needs_decision` | Lý do và trạng thái sẽ quay lại |
+| `reason` | Khi `blocked`, `needs_decision`, `cancelled` | Lý do |
+| `resume_to` | Khi `blocked` hoặc `needs_decision` | Trạng thái sẽ quay lại |
 | `evidence` | Khi `awaiting_ci`, `passed`, `ready_to_queue`, `merged` | Danh sách đường dẫn artifact, URL PR, run ID |
 
 Ví dụ:
 
 ```json
-{"package_id":"WP-K1-02","package_revision":"3f2a91c","expected_revision":0,"review_round":0,"operation_id":"assign-WP-K1-02-1","from":"pending","to":"assigned","actor":"proj/orchestrator","base_sha":"9b1e4d07"}
+{"package_id":"WP-K1-02","package_revision":"3f2a91c","expected_revision":0,"review_round":0,"operation_id":"assign-WP-K1-02-1","from":"pending","to":"assigned","actor":"proj/orchestrator","base_sha":"9b1e4d07c3a85f2e6d104b7a9c3e5f8a2b6d0c41"}
 ```
 
 Lệnh của `scripts/workflow.mjs`, chạy với target là thư mục bất kỳ trong repo:
@@ -114,7 +119,7 @@ Lệnh của `scripts/workflow.mjs`, chạy với target là thư mục bất k�
 | Lệnh | Tác dụng |
 | --- | --- |
 | `validate <target>` | Kiểm mọi package (trường bắt buộc, đường dẫn, `owns` chồng `out_of_scope`, DAG) và phát lại ledger. Exit 1 nếu có lỗi. |
-| `status <target>` | Trạng thái, số lượt review/trả về của từng gói và danh sách gói sẵn sàng giao kèm lý do chờ. |
+| `status <target>` | Trạng thái, số lượt review/trả về của từng gói, lý do chờ của gói `pending`. `ready_to_assign` là các gói giao được nếu xét riêng; `ready_conflicts` chỉ ra các cặp trong đó loại trừ nhau; `assignable_together` là một nhóm giao cùng lúc được. |
 | `record <target> <event.json \| ->` | Khóa ledger, kiểm event theo trạng thái hiện tại rồi nối thêm. Từ chối nếu ledger đang lỗi hoặc package không hợp lệ. |
 
 Package viết bằng tập con YAML: mapping, list dạng khối hoặc `[a, b]`, chuỗi, số nguyên, `true`/`false`/`null` và comment. Không dùng anchor, block scalar `|`/`>` hay flow map. Đặt SHA và revision trong ngoặc kép để không bị đọc thành số.
